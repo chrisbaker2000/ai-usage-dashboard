@@ -231,8 +231,9 @@ def _names_a_blocking_bucket(raw: object) -> bool:
 def signed_in_email(log: bytes) -> str:
     """Return the account one agy run logged as signing in.
 
-    Every sign-in record of the run must be readable (``SIGNED_IN_FIELDS``) and name the same account. A
-    run that signed in twice as different accounts read its quota for one of them, and nothing says which.
+    Every sign-in record of the run must be readable (``SIGNED_IN_FIELDS``) and name the same account.
+    The account is the key ``identity_for`` stores, so letter case alone is the same account. A run that
+    signed in twice as different accounts read its quota for one of them, and nothing says which.
 
     Raises:
         ProviderSchemaError: if the run logged no sign-in, or a sign-in record that cannot be read.
@@ -248,7 +249,7 @@ def signed_in_email(log: bytes) -> str:
         raise ProviderSchemaError(f"{SERVICE_NAME} did not log who is signed in")
     first, *others = sorted(emails)
     for other in others:
-        ensure_same_login(first, other, "Gemini")
+        ensure_same_login(identity_for(first).external_id, identity_for(other).external_id, "Gemini")
     return first
 
 

@@ -29,6 +29,13 @@ def test_pyproject_and_the_codex_client_use_the_package_version() -> None:
     assert CLIENT_INFO["version"] == __version__
 
 
+def test_the_lockfile_names_the_same_package_version() -> None:
+    lock = tomllib.loads((ROOT / "uv.lock").read_text(encoding="utf-8"))
+    ours = [package["version"] for package in lock["package"] if package["name"] == "usagedash"]
+
+    assert ours == [__version__]
+
+
 def test_the_changelog_opens_with_the_package_version() -> None:
     headings = CHANGELOG_HEADING.findall((ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
 

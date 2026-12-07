@@ -242,6 +242,14 @@ class TestWhoSignedIn:
         with pytest.raises(NoQuotaDataError):
             signed_in_email(sign_in_line(PERSONA_EMAIL) + sign_in_line("persona.b@example.test"))
 
+    def test_letter_case_is_the_same_account_and_a_different_mailbox_is_still_refused(self) -> None:
+        spelled = "Persona.A@Example.Test"
+
+        assert signed_in_email(sign_in_line(spelled) + sign_in_line(spelled.lower())) == spelled
+        assert identity_for(spelled).external_id == identity_for(spelled.lower()).external_id
+        with pytest.raises(NoQuotaDataError):
+            signed_in_email(sign_in_line(spelled) + sign_in_line("persona.b@example.test"))
+
     @pytest.mark.parametrize(
         "log",
         [b"", b"applyAuthResult: email=, authMethod=consumer\n", b"OAuth: authenticated successfully as someone\n"],
