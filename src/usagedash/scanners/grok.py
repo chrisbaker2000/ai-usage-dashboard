@@ -29,7 +29,8 @@ from usagedash.timeutil import hour_bucket
 from usagedash.validation import Instant, LenientModel
 
 TokenCount = Annotated[int, Field(ge=0, le=MAX_TOKENS_PER_RECORD)]
-USAGE_FILE_DEPTH = 2
+# Why: the agent host stopped writing the CLI tree on 2026-12-01. Scanning one tree drops the other.
+_SESSION_TREES = ((Path("sessions"), 2), (Path("agent-host") / "sessions", 1))
 
 
 class _Counts(LenientModel):
@@ -93,7 +94,7 @@ class GrokSessionScanner:
     def scan(
         self, database: Database, resolve_account: AccountResolver, now: datetime, backfill_days: int
     ) -> ScanReport:
-        usage_files, report = session_files(self._home / "sessions", "usage.json", depth=USAGE_FILE_DEPTH)
+        usage_files, report = self._usage_files()
         with database.connect() as conn:
             cursors = db.load_cursors(conn, Provider.GROK)
         floor_ns = stable_backfill_floor_ns(self._backfill_floor, now, backfill_days)
@@ -101,6 +102,15 @@ class GrokSessionScanner:
             scan_file = partial(self._scan_file, database, path, cursors.get(str(path)), resolve_account, floor_ns)
             report = report.merged(isolated(path.parent.name, scan_file))
         return report
+
+    def _usage_files(self) -> tuple[list[Path], ScanReport]:
+        found: list[Path] = []
+        report = ScanReport()
+        for relative, depth in _SESSION_TREES:
+            files, tree_report = session_files(self._home / relative, "usage.json", depth=depth)
+            found.extend(files)
+            report = report.merged(tree_report)
+        return sorted(found), report
 
     def _scan_file(
         self,

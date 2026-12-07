@@ -1,10 +1,12 @@
 """CLI-mode sources, exercised against a real child process speaking each vendor's protocol over real pipes."""
 
+import contextlib
 import json
 import logging
 import os
 import re
 import signal
+import stat
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -21,7 +23,6 @@ from tests.factories import (
 from tests.payloads import (
     codex_usage_payload,
     grok_auth_file,
-    grok_billing_log_line,
     grok_credits_config,
     write_claude_account_file,
 )
@@ -35,10 +36,13 @@ from usagedash.providers.claude import identified_claude_home, identity_from_acc
 from usagedash.providers.claude_cli import ClaudeCliSource, cli_environment
 from usagedash.providers.codex_cli import CodexCliSource
 from usagedash.providers.grok import CreditsConfig
-from usagedash.providers.grok_cli import GrokCliSource
+from usagedash.providers.grok_cli import GrokCliSource, quota_environment, quota_state_directory
 from usagedash.rpc import JsonLineProcess, child_environment, jsonrpc_result
 
 FAKE_CLI = [sys.executable, str(Path(__file__).parent / "fakes" / "fake_cli.py")]
+# The JSON-lines tests still speak the agent's old dialect. The quota read does not.
+_AGENT_INITIALIZE = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}
+_AGENT_BILLING = {"jsonrpc": "2.0", "id": 1, "method": "_x.ai/billing", "params": {}}
 SECOND_PERSONA_EMAIL = "second.persona@example.test"
 CLAUDE_RATE_LIMITS: dict[str, object] = {
     "limits": [
@@ -160,69 +164,6 @@ class TestALoginThatChangesDuringTheExchange:
         reading = self.grok_source(tmp_path, now, FAKE_CHANGE_CONTENT=unchanged).read_quota(now)
 
         assert reading.identity.external_id == "grok-user-a"
-
-
-class TestTierOfTheLastBillingRecord:
-    WRITER = 4242
-
-    def record(self, tier: object = "SuperGrok", pid: object = WRITER) -> bytes:
-        return json.dumps(
-            {"pid": pid, "msg": "billing: fetched credits config", "ctx": {"subscriptionTier": tier}}
-        ).encode()
-
-    def test_nothing_logged_gives_no_tier(self) -> None:
-        assert grok_cli.tier_of_last_billing_record(b"", self.WRITER) is None
-        assert grok_cli.tier_of_last_billing_record(b'{"msg": "session started"}\n', self.WRITER) is None
-
-    def test_the_last_billing_record_decides(self) -> None:
-        log = self.record("First") + b"\n" + self.record("Second") + b"\n"
-
-        assert grok_cli.tier_of_last_billing_record(log, self.WRITER) == "Second"
-
-    @pytest.mark.parametrize(
-        "not_a_billing_record",
-        [
-            b'{"msg": "tool output", "ctx": {"text": "billing: fetched credits config"}}',
-            b'"billing: fetched credits config"',
-            b'["billing: fetched credits config"]',
-        ],
-    )
-    def test_a_valid_record_that_only_mentions_the_billing_text_is_passed_over(
-        self, not_a_billing_record: bytes
-    ) -> None:
-        log = self.record("Kept") + b"\n" + not_a_billing_record + b"\n"
-
-        assert grok_cli.tier_of_last_billing_record(log, self.WRITER) == "Kept"
-
-    @pytest.mark.parametrize(
-        "unusable",
-        [
-            b'{"msg": "billing: fetched credits config", "ctx": {"subscriptionTier": "Cut',
-            b'{"pid": 4242, "msg": "billing: fetched credits config", "ctx": {"subscriptionTier": 7}}',
-            b'{"pid": 4242, "msg": "billing: fetched credits config", "ctx": []}',
-            b"billing: fetched credits config " + b"[" * 100_000,
-        ],
-    )
-    def test_a_last_record_that_cannot_be_used_is_not_replaced_by_an_earlier_one(self, unusable: bytes) -> None:
-        assert grok_cli.tier_of_last_billing_record(self.record("Earlier") + b"\n" + unusable, self.WRITER) is None
-
-    def test_a_usable_record_after_an_unusable_one_is_used(self) -> None:
-        log = b'{"pid": 4242, "msg": "billing: fetched credits config", "ctx": []}\n' + self.record("Newest") + b"\n"
-
-        assert grok_cli.tier_of_last_billing_record(log, self.WRITER) == "Newest"
-
-    @pytest.mark.parametrize("other", [1, "4242", True, None], ids=["another process", "text", "a flag", "no pid"])
-    def test_a_record_another_process_wrote_is_passed_over(self, other: object) -> None:
-        """In a working home an open Grok session logs its own billing, which can be an earlier login's."""
-        log = self.record("This Exchange") + b"\n" + self.record("Another Process", pid=other) + b"\n"
-
-        assert grok_cli.tier_of_last_billing_record(log, self.WRITER) == "This Exchange"
-
-    def test_a_flag_is_not_a_process_id_though_python_counts_true_as_one(self) -> None:
-        assert grok_cli.tier_of_last_billing_record(self.record("Flagged", pid=True), 1) is None
-
-    def test_a_record_that_states_no_tier_gives_none(self) -> None:
-        assert grok_cli.tier_of_last_billing_record(self.record(None), self.WRITER) is None
 
 
 class TestChildEnvironment:
@@ -347,7 +288,7 @@ class TestJsonLineProcess:
         """The fake prints a banner, blank lines, a JSON array, and a JSON string before it answers."""
         environment = fake_environment("grok", "ok", tmp_path / "record")
         with JsonLineProcess(FAKE_CLI, env=environment, cwd=tmp_path, service="Fake") as process:
-            result = jsonrpc_result(process, grok_cli.INITIALIZE_REQUEST, time.monotonic() + 10, service="Fake")
+            result = jsonrpc_result(process, _AGENT_INITIALIZE, time.monotonic() + 10, service="Fake")
 
         assert result == {"protocolVersion": 1}
 
@@ -459,7 +400,7 @@ class TestJsonLineProcess:
             JsonLineProcess(FAKE_CLI, env=environment, cwd=tmp_path, service="Fake") as process,
             pytest.raises(ProviderRequestError, match=message),
         ):
-            jsonrpc_result(process, grok_cli.BILLING_REQUEST, time.monotonic() + 10, service="Fake")
+            jsonrpc_result(process, _AGENT_BILLING, time.monotonic() + 10, service="Fake")
 
 
 class TestAnEquivalentClaudeAccountFile:
@@ -1513,10 +1454,10 @@ class TestGrokCliSource:
 
         reading = source.read_quota(now)
 
-        assert recorded(record)[0]["env"] == {"GROK_HOME": str(tmp_path)}
+        assert recorded(record)[0]["env"] == quota_environment({}, tmp_path, quota_state_directory(tmp_path, None))
         assert reading.identity.external_id == "grok-user-b"
 
-    def test_reads_billing_through_the_agent_protocol_without_opening_a_session(
+    def test_reads_the_plan_window_from_grok_usage_without_starting_the_agent(
         self, tmp_path: Path, now: datetime
     ) -> None:
         grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test")
@@ -1526,101 +1467,317 @@ class TestGrokCliSource:
 
         assert reading.source == "api"
         assert reading.observed_at == now
-        assert (reading.identity.external_id, reading.identity.plan) == ("grok-user-b", None)
-        assert [(w.key, w.used_percent) for w in reading.windows] == [("weekly", 31)]
+        assert (reading.identity.external_id, reading.identity.plan) == ("grok-user-b", "Ultra")
+        assert [(w.key, w.label, w.used_percent, w.window_seconds) for w in reading.windows] == [
+            ("weekly", "Weekly credits", 31, WEEK)
+        ]
+        assert reading.windows[0].resets_at == datetime(2026, 12, 8, 12, 52, 42, tzinfo=UTC)
+        assert [(fact.label, fact.value) for fact in reading.facts] == [("On-demand usage", "Unlimited")]
         launch = recorded(record)[0]
-        assert launch["env"] == {"GROK_HOME": str(tmp_path)}
-        assert launch["argv"] == ["agent", "--no-leader", "stdio"]
-        assert [message["method"] for message in received_messages(record)] == ["initialize", "_x.ai/billing"]
+        assert launch["env"] == quota_environment({}, tmp_path, quota_state_directory(tmp_path, None))
+        assert launch["argv"] == ["usage", "--json"]
+        assert received_messages(record) == []
 
-    def logged_before(self, home: Path, *lines: bytes) -> Path:
-        log = home / "logs" / "unified.jsonl"
-        log.parent.mkdir(exist_ok=True)
-        log.write_bytes(b"".join(lines))
-        return log
-
-    def plan_after(self, home: Path, now: datetime, *logged_during: bytes) -> str | None:
-        """Read once, with the CLI appending ``logged_during`` to its log while it answers the billing request."""
-        grok_auth_file(home / "auth.json")
-        logging = {"FAKE_GROK_LOG": b"".join(logged_during).decode()} if logged_during else {}
-        return self.source(home, "ok", home / "record", **logging).read_quota(now).identity.plan
-
-    def test_takes_the_plan_tier_from_the_record_the_cli_logs_during_the_exchange(
+    def test_a_missing_plan_leaves_the_plan_unknown_and_the_window_is_still_read(
         self, tmp_path: Path, now: datetime
     ) -> None:
-        self.logged_before(
-            tmp_path,
-            grok_billing_log_line(now - timedelta(hours=5), now, tier="Stale Tier"),
-            grok_billing_log_line(now - timedelta(seconds=2), now, tier="Another Login's Tier"),
+        grok_auth_file(tmp_path / "auth.json")
+
+        reading = self.source(tmp_path, "no_plan", tmp_path / "record").read_quota(now)
+
+        assert (reading.identity.plan, reading.windows[0].used_percent) == (None, 31)
+
+    def add_hub(self, home: Path, *, expires_at: str = "2030-01-01T00:00:00+00:00") -> None:
+        document = json.loads((home / "auth.json").read_text())
+        document["cursor::session"] = {
+            "user_id": "cursor-session-user",
+            "key": "synthetic-cursor-token",
+            "create_time": "2026-12-02T15:24:59.454406+00:00",
+            "expires_at": expires_at,
+        }
+        (home / "auth.json").write_text(json.dumps(document))
+
+    def test_a_hub_session_stores_the_usage_under_the_account_whoami_names(self, tmp_path: Path, now: datetime) -> None:
+        """The xAI member and the hub user id are not that account. grok 2.0.7, 2026-12-02."""
+        grok_auth_file(
+            tmp_path / "auth.json",
+            user_id="grok-user-b",
+            email="user-b@example.test",
+            create_time=now - timedelta(hours=1),
+        )
+        self.add_hub(tmp_path)
+        record = tmp_path / "record"
+
+        reading = self.source(
+            tmp_path, "ok", record, FAKE_GROK_EMAIL="signed-in@example.test", FAKE_GROK_USER_ID="4242"
+        ).read_quota(now)
+
+        assert (reading.identity.external_id, reading.identity.email, reading.identity.plan) == (
+            "4242",
+            "signed-in@example.test",
+            "Ultra",
+        )
+        assert "cursor-session-user" not in (reading.identity.external_id, reading.identity.email or "")
+        assert "synthetic-whoami-secret" not in str(reading.identity)
+        isolated = quota_environment({}, tmp_path, quota_state_directory(tmp_path, None))
+        assert [entry["env"] for entry in recorded(record)] == [isolated, isolated, isolated]
+        assert [entry["argv"] for entry in recorded(record)] == [
+            ["whoami", "--format", "json"],
+            ["usage", "--json"],
+            ["whoami", "--format", "json"],
+        ]
+
+    def test_the_quota_commands_run_in_a_private_directory_and_leave_the_account_home_alone(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        """The background service must not seed the interactive home's sessions or load its MCP servers.
+
+        The flags turned off are named in this test. Taking them from the helper that sets them
+        would let a dropped flag pass.
+        """
+        home = tmp_path / "account"
+        home.mkdir()
+        grok_auth_file(home / "auth.json", user_id="grok-user-b", email="user-b@example.test")
+        data = tmp_path / "data"
+        record = tmp_path / "record"
+        source = GrokCliSource(
+            home,
+            FAKE_CLI,
+            {
+                **fake_environment("grok", "ok", record),
+                "GROK_HOME": str(home),
+                "GROK_AUTH": '{"synthetic": "another login"}',
+                "GROK_CURSOR_MCPS_ENABLED": "1",
+                "GROK_SESSION_REGISTRY": "1",
+            },
+            helper_directory=data,
         )
 
-        assert self.plan_after(tmp_path, now, grok_billing_log_line(now, now, tier="SuperGrok")) == "SuperGrok"
+        source.read_quota(now)
 
-    def test_a_tier_logged_before_the_exchange_is_not_used_however_recent_it_is(
+        environment = recorded(record)[0]["env"]
+        state = Path(environment["GROK_HOME"])
+        assert state == quota_state_directory(home, data)
+        assert state.is_relative_to(data / "grok-cli-state")
+        assert not state.is_relative_to(home)
+        assert environment["GROK_AUTH_PATH"] == str(home / "auth.json")
+        disabled = {
+            "GROK_AGENT_HOST_HOSTED_MCP": "0",
+            "GROK_SESSION_REGISTRY": "0",
+            "GROK_CURSOR_MCPS_ENABLED": "0",
+            "GROK_CLAUDE_MCPS_ENABLED": "0",
+            "GROK_CODEX_MCPS_ENABLED": "0",
+            "GROK_CURSOR_SESSIONS_ENABLED": "0",
+            "GROK_CLAUDE_SESSIONS_ENABLED": "0",
+            "GROK_CODEX_SESSIONS_ENABLED": "0",
+            "GROK_CURSOR_HOOKS_ENABLED": "0",
+            "GROK_CLAUDE_HOOKS_ENABLED": "0",
+            "GROK_CODEX_HOOKS_ENABLED": "0",
+            "GROK_MANAGED_MCPS_ENABLED": "0",
+            "GROK_MANAGED_MCP_GATEWAY_TOOLS_ENABLED": "0",
+        }
+        assert {name: environment[name] for name in disabled} == disabled
+        assert "GROK_AUTH" not in environment
+        assert stat.S_IMODE(state.stat().st_mode) == 0o700
+        assert not (home / "agent-host").exists()
+        assert quota_state_directory(tmp_path / "other-account", data) != state
+
+    def test_a_whoami_account_that_changes_during_the_read_is_refused(self, tmp_path: Path, now: datetime) -> None:
+        grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test")
+        self.add_hub(tmp_path)
+
+        with pytest.raises(NoQuotaDataError, match=r"^the Grok login changed while it was being read"):
+            self.source(tmp_path, "whoami_switches", tmp_path / "record").read_quota(now)
+
+    def test_a_hub_whose_cli_is_not_signed_in_is_reported_in_our_words(self, tmp_path: Path, now: datetime) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+        self.add_hub(tmp_path)
+        record = tmp_path / "record"
+
+        with pytest.raises(
+            CredentialUnavailableError, match=r"^Grok CLI is not signed in; run `usagedash login grok`$"
+        ) as raised:
+            self.source(tmp_path, "not_logged_in", record).read_quota(now)
+
+        assert "synthetic-secret" not in str(raised.value)
+        assert [entry["argv"] for entry in recorded(record)] == [["whoami", "--format", "json"]]
+
+    def test_whoami_output_that_is_not_json_is_a_schema_error_and_is_not_quoted(
         self, tmp_path: Path, now: datetime
     ) -> None:
-        """After a change of login, the record from seconds ago is the previous login's."""
-        self.logged_before(tmp_path, grok_billing_log_line(now - timedelta(seconds=2), now, tier="Previous Login"))
+        grok_auth_file(tmp_path / "auth.json")
+        self.add_hub(tmp_path)
 
-        assert self.plan_after(tmp_path, now) is None
+        with pytest.raises(ProviderSchemaError, match=r"whoami could not be interpreted$") as raised:
+            self.source(tmp_path, "whoami_not_json", tmp_path / "record").read_quota(now)
 
-    def test_a_record_another_grok_process_logs_during_the_exchange_is_not_this_login_s_plan(
+        assert "synthetic-secret" not in str(raised.value)
+
+    def test_whoami_that_is_not_authenticated_is_signed_out_without_its_status_text(
         self, tmp_path: Path, now: datetime
     ) -> None:
-        """A request an open session began under an earlier login can be logged after the mark."""
-        logged = grok_billing_log_line(now, now, tier="SuperGrok") + grok_billing_log_line(
-            now, now, tier="Earlier Login", pid=1
-        )
+        grok_auth_file(tmp_path / "auth.json")
+        self.add_hub(tmp_path)
 
-        assert self.plan_after(tmp_path, now, logged) == "SuperGrok"
+        with pytest.raises(CredentialUnavailableError, match=r"^Grok CLI is not signed in") as raised:
+            self.source(tmp_path, "whoami_unauthenticated", tmp_path / "record").read_quota(now)
 
-    def test_a_home_with_no_log_yet_takes_the_tier_from_the_log_the_exchange_creates(
-        self, tmp_path: Path, now: datetime
-    ) -> None:
-        assert self.plan_after(tmp_path, now, grok_billing_log_line(now, now, tier="SuperGrok")) == "SuperGrok"
+        assert "synthetic-secret" not in str(raised.value)
+        assert "unauthenticated" not in str(raised.value)
+
+    def test_an_authenticated_whoami_that_names_nobody_is_a_schema_error(self, tmp_path: Path, now: datetime) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+        self.add_hub(tmp_path)
+
+        with pytest.raises(ProviderSchemaError, match=r"unexpected shape: userInfo$"):
+            self.source(tmp_path, "whoami_no_user", tmp_path / "record").read_quota(now)
+
+    def test_a_whoami_user_id_that_is_a_flag_is_a_schema_error(self, tmp_path: Path, now: datetime) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+        self.add_hub(tmp_path)
+
+        with pytest.raises(ProviderSchemaError, match="unexpected shape") as raised:
+            self.source(tmp_path, "whoami_bool_id", tmp_path / "record").read_quota(now)
+
+        assert "true" not in str(raised.value).lower()
 
     @pytest.mark.parametrize(
-        "newest",
+        ("user_info", "expected"),
         [
-            b'{"msg": "billing: fetched credits config", "ctx": {"subscriptionTier": "Cut sh',
-            b'{"msg": "billing: fetched credits config", "ctx": {"subscriptionTier": 7}}\n',
-            b'{"msg": "billing: fetched credits config", "ctx": "reshaped"}\n',
-            b'{"msg": "billing: fetched credits config"}\n',
-            b'{"msg": "billing: fetched credits config", "ctx": {}}\n',
+            ({"email": PERSONA_EMAIL}, (PERSONA_EMAIL, PERSONA_EMAIL, PERSONA_EMAIL)),
+            ({"userId": 4242}, ("4242", "Grok account", None)),
         ],
     )
-    def test_a_newest_record_that_gives_no_tier_leaves_the_plan_unknown_instead_of_using_an_older_one(
-        self, tmp_path: Path, now: datetime, newest: bytes
+    def test_whoami_accepts_either_identifier_on_its_own(
+        self, user_info: dict[str, object], expected: tuple[str, str, str | None]
     ) -> None:
-        assert self.plan_after(tmp_path, now, grok_billing_log_line(now, now, tier="Older Record"), newest) is None
+        identity = grok_cli._account_from_whoami(
+            json.dumps({"status": "authenticated", "userInfo": user_info}).encode()
+        )
 
-    def test_a_log_that_cannot_be_opened_after_the_exchange_leaves_the_plan_unknown_and_the_read_succeeds(
-        self, tmp_path: Path, now: datetime
+        assert (identity.external_id, identity.default_label, identity.email) == expected
+
+    def test_a_home_with_no_hub_session_is_not_a_current_login_until_a_read_succeeds(self, tmp_path: Path) -> None:
+        grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test")
+        record = tmp_path / "record"
+        source = self.source(tmp_path, "ok", record)
+
+        assert source.current_identity() is None
+        assert not record.exists()
+
+    def test_the_working_source_asks_whoami_only_while_the_hub_token_would_not_be_refreshed(
+        self, tmp_path: Path
     ) -> None:
-        log = self.logged_before(tmp_path, grok_billing_log_line(now - timedelta(hours=5), now))
-        log.chmod(0)
-        try:
-            plan = self.plan_after(tmp_path, now)
-        finally:
-            log.chmod(0o600)
+        grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test")
+        self.add_hub(tmp_path, expires_at="2020-01-01T00:00:00+00:00")
+        record = tmp_path / "record"
+        reader = self.source(tmp_path, "ok", record, FAKE_GROK_EMAIL="signed-in@example.test")
 
-        assert plan is None
+        identity = grok.GrokSource(tmp_path, reader).current_identity()
 
-    def test_a_log_whose_length_cannot_be_told_before_the_exchange_leaves_the_plan_unknown(
+        assert identity is None
+        assert not record.exists()
+
+        self.add_hub(tmp_path)
+        identity = grok.GrokSource(tmp_path, reader).current_identity()
+
+        assert identity is not None
+        assert (identity.external_id, identity.email) == ("4242", "signed-in@example.test")
+        assert [entry["argv"] for entry in recorded(record)] == [["whoami", "--format", "json"]]
+
+    @pytest.mark.parametrize("key", [None, "bad token"])
+    def test_the_working_source_does_not_ask_whoami_for_a_hub_token_it_could_not_send(
+        self, tmp_path: Path, key: str | None
+    ) -> None:
+        """A future expiry is not enough: a missing or unusable hub token would be refreshed."""
+        grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test")
+        self.add_hub(tmp_path)
+        document = json.loads((tmp_path / "auth.json").read_text())
+        if key is None:
+            del document["cursor::session"]["key"]
+        else:
+            document["cursor::session"]["key"] = key
+        (tmp_path / "auth.json").write_text(json.dumps(document))
+        record = tmp_path / "record"
+        reader = self.source(tmp_path, "ok", record)
+
+        assert grok.GrokSource(tmp_path, reader).current_identity() is None
+        assert not record.exists()
+
+    def test_a_hub_that_cannot_be_read_is_not_reported_as_the_xai_member(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test")
+        self.add_hub(tmp_path)
+        record = tmp_path / "record"
+        reader = self.source(tmp_path, "ok", record)
+
+        def unreadable(_home: Path) -> None:
+            raise CredentialUnavailableError("cannot read auth.json: OSError")
+
+        monkeypatch.setattr(grok, "cursor_hub_session", unreadable)
+
+        assert grok.GrokSource(tmp_path, reader).current_identity() is None
+        assert not record.exists()
+
+    def test_a_damaged_hub_is_not_reported_as_the_xai_member(self, tmp_path: Path) -> None:
+        grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test")
+        document = json.loads((tmp_path / "auth.json").read_text())
+        document["cursor::session"] = "not an object"
+        (tmp_path / "auth.json").write_text(json.dumps(document))
+        record = tmp_path / "record"
+
+        assert grok.GrokSource(tmp_path, self.source(tmp_path, "ok", record)).current_identity() is None
+        assert not record.exists()
+
+    def test_a_failed_hub_lookup_inside_the_reader_is_not_stored_as_the_xai_member(
         self, tmp_path: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Without the mark, what the exchange appended cannot be told from what was there before."""
-        self.logged_before(tmp_path, grok_billing_log_line(now - timedelta(seconds=2), now, tier="Previous Login"))
-        real_stat = Path.stat
+        grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test", create_time=now)
+        self.add_hub(tmp_path)
+        record = tmp_path / "record"
 
-        def stat(path: Path, **options: Any) -> os.stat_result:
-            if path.name == "unified.jsonl":
-                raise PermissionError(13, "Permission denied")
-            return real_stat(path, **options)
+        def unreadable(_home: Path) -> None:
+            raise CredentialUnavailableError("cannot read auth.json: OSError")
 
-        monkeypatch.setattr(Path, "stat", stat)
+        monkeypatch.setattr(grok_cli, "cursor_hub_session", unreadable)
 
-        assert self.plan_after(tmp_path, now, grok_billing_log_line(now, now, tier="SuperGrok")) is None
+        with pytest.raises(CredentialUnavailableError, match=r"^cannot read auth.json: OSError$"):
+            grok.GrokSource(tmp_path, self.source(tmp_path, "ok", record)).read_quota(now)
+
+        assert not record.exists()
+
+    def test_a_hub_that_appears_during_usage_is_not_stored_as_the_xai_member(
+        self, tmp_path: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        grok_auth_file(tmp_path / "auth.json", user_id="grok-user-b", email="user-b@example.test")
+        record = tmp_path / "record"
+        source = self.source(tmp_path, "ok", record)
+        run_usage = source._run_usage
+
+        def usage_then_a_hub(environment: dict[str, str]) -> tuple[int, bytes, bool]:
+            result = run_usage(environment)
+            self.add_hub(tmp_path)
+            return result
+
+        monkeypatch.setattr(source, "_run_usage", usage_then_a_hub)
+
+        with pytest.raises(NoQuotaDataError, match=r"^the Grok login changed while it was being read"):
+            source.read_quota(now)
+
+        assert [entry["argv"] for entry in recorded(record)] == [["usage", "--json"]]
+
+    def test_a_cli_that_is_not_signed_in_is_reported_in_our_words(self, tmp_path: Path, now: datetime) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+        record = tmp_path / "record"
+
+        with pytest.raises(
+            CredentialUnavailableError, match=r"^Grok CLI is not signed in; run `usagedash login grok`$"
+        ) as raised:
+            self.source(tmp_path, "not_signed_in", record).read_quota(now)
+
+        assert "device-code" not in str(raised.value)
+        assert received_messages(record) == []
 
     def test_a_home_nobody_has_logged_in_to_starts_no_process(self, tmp_path: Path, now: datetime) -> None:
         record = tmp_path / "record"
@@ -1631,24 +1788,35 @@ class TestGrokCliSource:
             source.read_quota(now)
         assert not record.exists()
 
-    def test_a_billing_error_from_the_cli_is_a_request_error(self, tmp_path: Path, now: datetime) -> None:
-        grok_auth_file(tmp_path / "auth.json")
-        with pytest.raises(ProviderRequestError, match=r"rejected _x\.ai/billing \(error code -32603\)$"):
-            self.source(tmp_path, "billing_error", tmp_path / "record").read_quota(now)
-
-    def test_a_reshaped_billing_result_is_a_schema_error(self, tmp_path: Path, now: datetime) -> None:
-        grok_auth_file(tmp_path / "auth.json")
-        with pytest.raises(
-            ProviderSchemaError,
-            match=r"billing result has an unexpected shape: config: Value error, states neither a usage percentage "
-            r"nor a complete current period$",
-        ):
-            self.source(tmp_path, "reshaped", tmp_path / "record").read_quota(now)
-
-    def test_an_account_that_has_used_nothing_is_read_as_zero_with_the_figure_marked_as_not_stated(
+    def test_a_usage_failure_is_a_request_error_and_carries_none_of_the_cli_s_text(
         self, tmp_path: Path, now: datetime
     ) -> None:
-        """Grok leaves the percentage out at zero. That is the account with the most room, not an unreadable one."""
+        grok_auth_file(tmp_path / "auth.json")
+
+        with pytest.raises(ProviderRequestError, match=r"^Grok CLI usage failed \(exit 1\)$") as raised:
+            self.source(tmp_path, "billing_error", tmp_path / "record").read_quota(now)
+
+        assert "synthetic-secret" not in str(raised.value)
+
+    def test_a_plan_window_without_a_percentage_is_a_schema_error_and_the_body_is_not_quoted(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+
+        with pytest.raises(ProviderSchemaError, match="states no usage percentage") as raised:
+            self.source(tmp_path, "reshaped", tmp_path / "record").read_quota(now)
+
+        assert "synthetic-secret" not in str(raised.value)
+
+    def test_output_that_is_not_json_is_a_schema_error_and_is_not_quoted(self, tmp_path: Path, now: datetime) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+
+        with pytest.raises(ProviderSchemaError, match=r"could not be interpreted$") as raised:
+            self.source(tmp_path, "not_json", tmp_path / "record").read_quota(now)
+
+        assert "synthetic-secret" not in str(raised.value)
+
+    def test_a_stated_zero_is_zero(self, tmp_path: Path, now: datetime) -> None:
         grok_auth_file(tmp_path / "auth.json")
 
         reading = self.source(tmp_path, "nothing_used", tmp_path / "record").read_quota(now)
@@ -1656,26 +1824,22 @@ class TestGrokCliSource:
         assert [(w.key, w.label, w.used_percent, w.window_seconds) for w in reading.windows] == [
             ("weekly", "Weekly credits", 0.0, WEEK)
         ]
-        assert reading.windows[0].resets_at == datetime.fromisoformat("2026-10-08T14:49:41.842876+00:00")
-        assert [(fact.label, fact.value) for fact in reading.facts] == [
-            ("Credits used", "Not stated by Grok, which leaves the figure out at zero"),
-            ("Prepaid balance", "11,970"),
-        ]
+        assert reading.windows[0].resets_at == datetime(2026, 12, 8, 12, 52, 42, tzinfo=UTC)
+        assert [(fact.label, fact.value) for fact in reading.facts] == [("On-demand usage", "Unlimited")]
+
+    def test_an_account_whose_limits_are_managed_has_no_window(self, tmp_path: Path, now: datetime) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+
+        reading = self.source(tmp_path, "managed", tmp_path / "record").read_quota(now)
+
+        assert reading.windows == ()
+        assert reading.identity.plan is None
+        assert [(fact.label, fact.value) for fact in reading.facts] == [("Usage limits", "Managed by your team")]
 
     def test_the_source_is_named_by_its_provider_and_home(self, tmp_path: Path) -> None:
         source = self.source(tmp_path, "ok", tmp_path / "record")
 
         assert (source.provider, source.source_id) == (Provider.GROK, f"grok:{tmp_path}")
-
-    def test_a_log_that_cannot_be_read_leaves_the_plan_unknown_without_failing_the_read(
-        self, tmp_path: Path, now: datetime
-    ) -> None:
-        grok_auth_file(tmp_path / "auth.json")
-        (tmp_path / "logs" / "unified.jsonl").mkdir(parents=True)
-
-        reading = self.source(tmp_path, "ok", tmp_path / "record").read_quota(now)
-
-        assert (reading.identity.plan, reading.windows[0].used_percent) == (None, 31)
 
     def test_a_cli_that_never_answers_times_out(
         self, tmp_path: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
@@ -1684,6 +1848,230 @@ class TestGrokCliSource:
         monkeypatch.setattr(grok_cli, "CLI_TIMEOUT_SECONDS", 0.5)
         with pytest.raises(ProviderRequestError, match="did not answer in time"):
             self.source(tmp_path, "silent", tmp_path / "record").read_quota(now)
+
+    def test_stdout_past_the_cap_is_refused_even_when_its_prefix_is_valid_json(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+
+        with pytest.raises(ProviderSchemaError, match=r"usage output is too large$") as raised:
+            self.source(tmp_path, "overflow", tmp_path / "record").read_quota(now)
+
+        assert "overflow-secret" not in str(raised.value)
+
+    def test_a_not_signed_in_marker_past_the_old_stderr_cap_is_still_our_words(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+
+        with pytest.raises(
+            CredentialUnavailableError, match=r"^Grok CLI is not signed in; run `usagedash login grok`$"
+        ) as raised:
+            self.source(tmp_path, "not_signed_in_late", tmp_path / "record").read_quota(now)
+
+        assert "late-secret" not in str(raised.value)
+
+    def test_a_helper_holding_the_pipes_does_not_hide_a_finished_report(
+        self, tmp_path: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        grok_auth_file(tmp_path / "auth.json")
+        record = tmp_path / "record"
+        monkeypatch.setattr(grok_cli, "CLI_TIMEOUT_SECONDS", 2.0)
+        started = time.monotonic()
+        try:
+            reading = self.source(tmp_path, "held_pipes", record).read_quota(now)
+        finally:
+            if record.exists():
+                for line in record.read_text().splitlines():
+                    held = json.loads(line).get("held_pid")
+                    if isinstance(held, int):
+                        with contextlib.suppress(ProcessLookupError):
+                            os.kill(held, signal.SIGKILL)
+
+        assert time.monotonic() - started < 1.5
+        assert reading.windows[0].used_percent == 31
+
+    def test_a_sign_in_marker_split_across_reads_is_still_seen(self) -> None:
+        seen, tail = grok_cli._stderr_sign_in_marker(b"", b"Error: Not signe")
+        assert seen is False
+        seen, tail = grok_cli._stderr_sign_in_marker(tail, b"d in\n")
+        assert seen is True
+        assert tail == b""
+
+
+class TestGrokUsageReport:
+    """``grok usage --json`` as grok 2.0.6 prints it. A missing percentage is not zero."""
+
+    LIVE = (
+        '{"status":"ok","plan":"Ultra","period":"weekly","usedPercent":21.26004151999278,'
+        '"resetsAt":"2026-12-08T12:52:42Z","payAsYouGo":{"mode":"unlimited","usedCents":0},"partialFailure":null}'
+    )
+
+    def report(self, **changes: object) -> grok_cli._UsageReport:
+        body: dict[str, object] = {
+            "status": "ok",
+            "plan": "Ultra",
+            "period": "weekly",
+            "usedPercent": 21,
+            "resetsAt": "2026-12-08T12:52:42Z",
+        }
+        body.update(changes)
+        return grok_cli._UsageReport.model_validate(body)
+
+    def _usage_bytes(self, **changes: object) -> bytes:
+        body: dict[str, object] = {
+            "status": "ok",
+            "plan": "Ultra",
+            "period": "weekly",
+            "usedPercent": 21,
+            "resetsAt": "2026-12-08T12:52:42Z",
+        }
+        body.update(changes)
+        return json.dumps(body).encode()
+
+    def test_the_answer_grok_2_prints_is_a_weekly_window_and_its_plan(self) -> None:
+        windows, facts, plan = grok_cli.usage_windows_and_facts(
+            grok_cli._UsageReport.model_validate(json.loads(self.LIVE))
+        )
+
+        assert plan == "Ultra"
+        assert [(w.key, w.used_percent, w.window_seconds, w.resets_at) for w in windows] == [
+            ("weekly", 21.26004151999278, WEEK, datetime(2026, 12, 8, 12, 52, 42, tzinfo=UTC))
+        ]
+        assert facts == (Fact("On-demand usage", "Unlimited"),)
+
+    def test_a_plan_window_that_leaves_out_the_percentage_is_not_read_as_zero(self) -> None:
+        report = self.report(usedPercent=None)
+
+        with pytest.raises(ProviderSchemaError, match="states no usage percentage"):
+            grok_cli.usage_windows_and_facts(report)
+
+    def test_a_plan_window_without_a_period_names_the_field_and_not_the_payload(self) -> None:
+        with pytest.raises(ProviderSchemaError, match=r"unexpected shape: period$") as raised:
+            grok_cli.usage_windows_and_facts(self.report(period=None))
+
+        assert "Ultra" not in str(raised.value)
+
+    def test_a_stated_zero_has_no_unstated_fact(self) -> None:
+        windows, facts, _plan = grok_cli.usage_windows_and_facts(self.report(usedPercent=0))
+
+        assert windows[0].used_percent == 0.0
+        assert facts == ()
+
+    def test_a_plan_that_is_not_text_leaves_the_plan_unknown(self) -> None:
+        _windows, _facts, plan = grok_cli.usage_windows_and_facts(self.report(plan=7))
+
+        assert plan is None
+
+    @pytest.mark.parametrize(
+        "unusable",
+        ["", " \t ", "x" * 81, "Ultra\x00", "Ultra\tHeavy", "Ultra\nplan", "Ultr\u00e1", "Ultra\x7f"],
+    )
+    def test_an_unusable_text_plan_leaves_the_window_readable(self, unusable: str) -> None:
+        windows, facts, plan = grok_cli._report_from(self._usage_bytes(plan=unusable))
+
+        assert plan is None
+        assert windows[0].used_percent == 21
+        if unusable:
+            assert unusable not in " ".join(fact.value for fact in facts)
+
+    def test_a_trimmed_plan_at_the_length_cap_is_kept(self) -> None:
+        expected = "x" * 80
+        windows, _facts, plan = grok_cli._report_from(self._usage_bytes(plan=f"  {expected}  "))
+
+        assert plan == expected
+        assert windows[0].used_percent == 21
+
+    def test_a_monthly_window_has_no_fixed_length(self) -> None:
+        windows, _facts, _plan = grok_cli.usage_windows_and_facts(
+            self.report(period="monthly", usedPercent=12, resetsAt=None)
+        )
+
+        assert [(w.key, w.label, w.used_percent, w.window_seconds, w.resets_at) for w in windows] == [
+            ("monthly", "Monthly credits", 12, None, None)
+        ]
+
+    def test_limited_on_demand_is_shown_in_dollars(self) -> None:
+        _windows, facts, _plan = grok_cli.usage_windows_and_facts(
+            self.report(payAsYouGo={"mode": "limited", "usedCents": 250, "limitCents": 5000})
+        )
+
+        assert facts == (Fact("On-demand usage", "$2.50 of $50.00 cap"),)
+
+    def test_an_on_demand_mode_this_code_does_not_know_is_not_quoted(self) -> None:
+        _windows, facts, _plan = grok_cli.usage_windows_and_facts(
+            self.report(payAsYouGo={"mode": "surprise-synthetic", "usedCents": 1})
+        )
+
+        assert facts == (Fact("On-demand usage", "Not stated"),)
+        assert "surprise-synthetic" not in facts[0].value
+
+    def test_a_partial_failure_keeps_the_window_and_does_not_keep_the_cli_s_text(self) -> None:
+        windows, facts, _plan = grok_cli.usage_windows_and_facts(
+            self.report(partialFailure="daemon timed out synthetic-secret")
+        )
+
+        assert windows[0].used_percent == 21
+        assert facts == (Fact("Usage", "Some of it could not be loaded"),)
+        assert "synthetic-secret" not in facts[0].value
+
+    @pytest.mark.parametrize("partial", [None, False, "", "   ", {}, []])
+    def test_a_partial_failure_that_states_nothing_adds_no_fact(self, partial: object) -> None:
+        _windows, facts, _plan = grok_cli._report_from(self._usage_bytes(partialFailure=partial))
+
+        assert facts == ()
+
+    @pytest.mark.parametrize("partial", [True, "noted", {"reason": "synthetic-secret"}, ["synthetic-secret"]])
+    def test_a_stated_partial_failure_is_our_fact(self, partial: object) -> None:
+        windows, facts, _plan = grok_cli._report_from(self._usage_bytes(partialFailure=partial))
+
+        assert windows[0].used_percent == 21
+        assert facts == (Fact("Usage", "Some of it could not be loaded"),)
+        assert "synthetic-secret" not in facts[0].value
+
+    def test_a_partial_failure_that_is_not_a_flag_is_a_schema_error(self) -> None:
+        with pytest.raises(ProviderSchemaError, match=r"partialFailure: Value error, must be a flag$") as raised:
+            grok_cli._report_from(self._usage_bytes(partialFailure=0))
+
+        assert "0" not in str(raised.value)
+
+    @pytest.mark.parametrize(
+        ("status", "label", "value"),
+        [
+            ("managedByTeam", "Usage limits", "Managed by your team"),
+            ("apiKey", "Account", "An API key, which has no plan window"),
+            ("modelEndpoint", "Account", "A model endpoint, which has no plan window"),
+            ("selfMetered", "Account", "Self-metered, which has no plan window"),
+            ("noBillingData", "Billing", "No billing data available"),
+        ],
+    )
+    def test_a_status_without_a_personal_window_is_a_fact_and_not_a_window(
+        self, status: str, label: str, value: str
+    ) -> None:
+        report = grok_cli._UsageReport.model_validate({"status": status})
+        windows, facts, plan = grok_cli.usage_windows_and_facts(report)
+
+        assert windows == ()
+        assert plan is None
+        assert facts == (Fact(label, value),)
+
+    def test_an_unknown_status_is_a_schema_error_and_is_not_quoted(self) -> None:
+        report = grok_cli._UsageReport.model_validate({"status": "something-new"})
+
+        with pytest.raises(ProviderSchemaError, match=r"unexpected shape: status$") as raised:
+            grok_cli.usage_windows_and_facts(report)
+
+        assert "something-new" not in str(raised.value)
+
+    def test_an_unknown_period_is_a_schema_error_and_is_not_quoted(self) -> None:
+        raw = json.dumps({"status": "ok", "period": "fortnight", "usedPercent": 1, "plan": "Ultra"})
+
+        with pytest.raises(ProviderSchemaError, match="period") as raised:
+            grok_cli._report_from(raw.encode())
+
+        text = str(raised.value)
+        assert "fortnight" not in text
+        assert "Ultra" not in text
 
 
 class TestAGrokBillingAnswerWithoutAUsageFigure:

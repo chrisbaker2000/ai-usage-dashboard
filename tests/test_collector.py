@@ -132,6 +132,34 @@ def statuses(database: Database) -> dict[tuple[str, str], tuple[str | None, str 
 
 
 class TestSuccessfulCycle:
+    @pytest.mark.parametrize("failing", ["primary", "independent", "both", "neither"])
+    def test_scanner_failures_are_isolated_and_independent_scans_never_use_the_source_login(
+        self,
+        database: Database,
+        now: datetime,
+        failing: str,
+    ) -> None:
+        source = FakeSource("claude:home")
+        source.identity = make_identity(label="Standing")
+        source.result = make_reading(source.identity, now, make_window())
+        primary = FakeScanner(UsageDashError("primary failed") if failing in {"primary", "both"} else None)
+        independent = FakeScanner(UsageDashError("independent failed") if failing in {"independent", "both"} else None)
+        independent.probe_times = [now]
+        bundle = SourceBundle(source, primary, 0, independent_scanner=independent)
+        report = collector(database, FakeClock(now), bundle).run_cycle()
+        assert independent.resolved == [0]
+        assert primary.scans == (0 if failing in {"primary", "both"} else 1)
+        assert independent.scans == (0 if failing in {"independent", "both"} else 1)
+        assert report.outcomes[0].files_read == 2 * (primary.scans + independent.scans)
+        assert (report.outcomes[0].token_error is None) == (failing == "neither")
+
+    def test_an_independent_scanner_runs_without_a_primary_scanner(self, database: Database, now: datetime) -> None:
+        independent = FakeScanner()
+        bundle = SourceBundle(FakeSource("claude:home"), None, 0, independent_scanner=independent)
+        runner = collector(database, FakeClock(now), bundle)
+        assert runner._collect_tokens(bundle) == (None, 2)
+        assert independent.scans == 1
+
     def test_registers_the_account_stores_its_reading_and_marks_it_logged_in(
         self, database: Database, now: datetime
     ) -> None:
@@ -401,7 +429,6 @@ class TestFailureIsolation:
             "FAKE_PROTOCOL": "grok",
             "FAKE_SCENARIO": "billing_error",
             "FAKE_RECORD": str(tmp_path / "record"),
-            "FAKE_BILLING_ERROR": json.dumps({"code": -32603, "message": "synthetic-secret quoted by the CLI"}),
             "PATH": "/usr/bin:/bin",
         }
         source = GrokCliSource(tmp_path, FAKE_CLI, environment)
@@ -409,7 +436,8 @@ class TestFailureIsolation:
         report = collector(database, FakeClock(now), SourceBundle(source, None, 0)).run_cycle()
 
         stored = statuses(database)[(source.source_id, "quota")]
-        assert stored == ("ProviderRequestError", "Grok agent rejected _x.ai/billing (error code -32603)")
+        assert stored == ("ProviderRequestError", "Grok CLI usage failed (exit 1)")
+        assert "synthetic-secret" not in stored[1]
         assert report.outcomes[0].quota_error == f"{stored[0]}: {stored[1]}"
 
     def test_unreadable_session_files_are_reported_as_a_token_error(self, database: Database, now: datetime) -> None:

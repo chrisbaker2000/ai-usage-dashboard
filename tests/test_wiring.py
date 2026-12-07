@@ -16,8 +16,11 @@ from tests.test_scanners import (
     codex_meta,
     codex_totals,
     everything_to,
+    gemini_response,
+    gemini_user_input,
     grok_turn,
     usage_rows,
+    write_gemini_log,
 )
 from usagedash import credentials, db
 from usagedash.collector import SourceBundle
@@ -27,20 +30,85 @@ from usagedash.errors import ConfigError
 from usagedash.models import Provider, TokenCounts
 from usagedash.providers.claude import ClaudeSource
 from usagedash.providers.codex import CodexSource
+from usagedash.providers.gemini_cli import GeminiCliSource
 from usagedash.providers.grok import GrokSource
 from usagedash.providers.grok_cli import GrokCliSource
 from usagedash.scanners.base import build_account_resolver
+from usagedash.scanners.gemini import GeminiTranscriptScanner
 from usagedash.wiring import build_bundles, build_collector
 
 KEYCHAIN_ITEM_NOT_FOUND = 44
 
 
 class TestWiring:
+    @pytest.mark.parametrize("held", ["boundary", "unrecorded"])
+    def test_a_standing_login_hold_does_not_stop_independent_working_home_usage(
+        self,
+        tmp_path: Path,
+        database: Database,
+        now: datetime,
+        held: str,
+    ) -> None:
+        config = tmp_path / "config.toml"
+        config.write_text('[[gemini]]\nhome = "~/standing"\n')
+        settings = load_settings(env={"USAGEDASH_CONFIG": str(config)}, home=tmp_path)
+        transcript = tmp_path / ".gemini/antigravity-cli/brain/conversation/.system_generated/logs/transcript.jsonl"
+        append(transcript, gemini_user_input(), gemini_response(now))
+        write_gemini_log(tmp_path, "cli-session.log", "person@example.com", ended_at=now)
+        with httpx2.Client() as client:
+            runner = build_collector(settings, database, client, lambda: now)
+            bundle = next(bundle for bundle in runner._bundles if bundle.source.provider is Provider.GEMINI)
+            if held == "boundary":
+                runner._boundary_blocked.add(bundle.source.source_id)
+            else:
+                runner._login_unrecorded_since[bundle.source.source_id] = now
+            error, files_read = runner._collect_tokens(bundle)
+        assert error is not None
+        assert "not scanned" in str(error)
+        assert files_read == 1
+        with database.read() as conn:
+            account = db.find_account_id(conn, Provider.GEMINI, "person@example.com")
+        assert usage_rows(database) == {(account, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 25, 0, 1)}
+
+    @pytest.mark.parametrize("working_first", [False, True])
+    @pytest.mark.parametrize("alias", [False, True])
+    def test_working_home_listed_as_standing_is_scanned_only_with_its_own_timeline(
+        self,
+        tmp_path: Path,
+        database: Database,
+        now: datetime,
+        working_first: bool,
+        alias: bool,
+    ) -> None:
+        working = tmp_path
+        if alias:
+            working = tmp_path / "working-alias"
+            working.symlink_to(tmp_path, target_is_directory=True)
+        homes = [working, tmp_path / "standing"] if working_first else [tmp_path / "standing", working]
+        config = tmp_path / "config.toml"
+        config.write_text("".join(f'[[gemini]]\nhome = "{home}"\n' for home in homes))
+        settings = load_settings(env={"USAGEDASH_CONFIG": str(config)}, home=tmp_path)
+        transcript = tmp_path / ".gemini/antigravity-cli/brain/conversation/.system_generated/logs/transcript.jsonl"
+        append(transcript, gemini_user_input(), gemini_response(now))
+        with httpx2.Client() as client:
+            bundles = [
+                bundle for bundle in build_bundles(settings, client) if bundle.source.provider is Provider.GEMINI
+            ]
+        for _ in range(2):
+            for bundle in bundles:
+                assert bundle.scanner is not None
+                account_id = ACCOUNT_A if bundle.source.home == tmp_path.resolve() else ACCOUNT_A + 1
+                bundle.scanner.scan(database, everything_to(account_id), now, 35)
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 25, 0, 1)
+        }
+
     def test_direct_logins_get_a_session_scanner_and_standing_logins_do_not(self, tmp_path: Path) -> None:
         config = tmp_path / "config.toml"
         config.write_text(
             '[[claude]]\nconfig_dir = "~/homes/claude-work"\n[[codex]]\nhome = "~/homes/codex-work"\n'
-            '[[grok]]\nhome = "~/homes/grok-work"\n'
+            '[[grok]]\nhome = "~/homes/grok-work"\n[[gemini]]\nhome = "~/homes/gemini-work"\n'
+            '[[gemini]]\nhome = "~/homes/gemini-other"\n'
         )
         settings = load_settings(env={"USAGEDASH_CONFIG": str(config)}, home=tmp_path)
 
@@ -57,10 +125,19 @@ class TestWiring:
             ("codex", 1, "CodexCliSource", False),
             ("grok", 0, "GrokSource", True),
             ("grok", 1, "GrokCliSource", False),
+            ("gemini", 1, "GeminiCliSource", True),
+            ("gemini", 2, "GeminiCliSource", True),
         ]
-        assert len({bundle.source.source_id for bundle in bundles}) == 6
+        assert isinstance(bundles[6].scanner, GeminiTranscriptScanner)
+        assert isinstance(bundles[6].independent_scanner, GeminiTranscriptScanner)
+        assert bundles[6].independent_scanner._home == tmp_path
+        assert isinstance(bundles[7].scanner, GeminiTranscriptScanner)
+        assert bundles[7].independent_scanner is None
+        assert len({bundle.source.source_id for bundle in bundles}) == 8
 
-    @pytest.mark.parametrize(("section", "field"), [("claude", "config_dir"), ("codex", "home"), ("grok", "home")])
+    @pytest.mark.parametrize(
+        ("section", "field"), [("claude", "config_dir"), ("codex", "home"), ("grok", "home"), ("gemini", "home")]
+    )
     def test_one_home_listed_twice_under_two_spellings_is_refused(
         self, tmp_path: Path, section: str, field: str
     ) -> None:
@@ -250,6 +327,17 @@ class TestWiring:
         assert bundle.source.source_id == bundle.source._reader.source_id
         assert report.files_read == 0
 
+    def test_retargeting_the_link_after_the_gemini_source_is_built_keeps_the_scanner_there(
+        self, tmp_path: Path, database: Database, now: datetime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        bundle = self.bundle_split_by_retarget(tmp_path, monkeypatch, now, "gemini", GeminiCliSource)
+        assert bundle.scanner is not None
+
+        report = bundle.scanner.scan(database, everything_to(ACCOUNT_A), now, 35)
+
+        assert Path(bundle.source.source_id.removeprefix("gemini:")).name == "Original"
+        assert report.files_read == 0
+
     def bundle_split_by_retarget(
         self,
         tmp_path: Path,
@@ -268,6 +356,8 @@ class TestWiring:
         config = tmp_path / "config.toml"
         if tool == "claude":
             config.write_text(f'[[claude]]\nconfig_dir = "{link}"\nmode = "direct"\nkeychain_service = "synthetic"\n')
+        elif tool == "gemini":
+            config.write_text(f'[[gemini]]\nhome = "{link}"\nmode = "cli"\n')
         else:
             config.write_text(f'[[{tool}]]\nhome = "{link}"\nmode = "direct"\n')
         settings = load_settings(env={"USAGEDASH_CONFIG": str(config)}, home=tmp_path)
@@ -300,6 +390,23 @@ class TestWiring:
                 home / "sessions" / "rollout-other.jsonl",
                 codex_meta("workspace-other"),
                 codex_count(now, codex_totals(9, 0, 1), codex_totals(9, 0, 1)),
+            )
+            return
+        if tool == "gemini":
+            transcript = (
+                home
+                / ".gemini"
+                / "antigravity-cli"
+                / "brain"
+                / "conv-1"
+                / ".system_generated"
+                / "logs"
+                / "transcript.jsonl"
+            )
+            append(
+                transcript,
+                gemini_user_input(),
+                gemini_response(now, input_tokens=9, cache_read=0, output=1),
             )
             return
         usage = home / "sessions" / "project" / "session-1" / "usage.json"

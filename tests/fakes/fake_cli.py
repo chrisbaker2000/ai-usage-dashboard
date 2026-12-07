@@ -1,16 +1,20 @@
 """A stand-in for a vendor CLI's headless protocol mode, driven by environment variables.
 
-``FAKE_PROTOCOL`` selects the dialect (``claude``, ``codex``, ``grok``). ``FAKE_SCENARIO`` selects the
-behavior. ``FAKE_RECORD`` names a file where every received message and the relevant environment are
-appended, so a test can assert what the dashboard actually sent. ``FAKE_WORKSPACE`` is the ChatGPT
-workspace id the Codex dialect reports as logged in, sent exactly as given, blank values included.
-``FAKE_WORKSPACE_ABSENT`` makes it report no workspace id at all. In the ``usage_answer_from_env`` scenario the
-Claude dialect answers ``get_usage`` with the JSON object in ``FAKE_USAGE_ANSWER``.
+``FAKE_PROTOCOL`` selects the dialect (``claude``, ``codex``, ``grok``, ``gemini``). The ``gemini`` dialect
+is agy's one-shot print mode: it reads its input to the end, prints one answer, and only then writes the
+sign-in record to the ``--log-file`` it was given, as the real CLI writes its log when it exits.
+``FAKE_SCENARIO`` selects the behavior. ``FAKE_RECORD`` names a file where every received message and the
+relevant environment are appended, so a test can assert what the dashboard actually sent.
+``FAKE_WORKSPACE`` is the ChatGPT workspace id the Codex dialect reports as logged in, sent exactly as given,
+blank values included. ``FAKE_WORKSPACE_ABSENT`` makes it report no workspace id at all. In the
+``usage_answer_from_env`` scenario the Claude dialect answers ``get_usage`` with the JSON object in
+``FAKE_USAGE_ANSWER``.
 """
 
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -64,6 +68,104 @@ GROK_RESULT_WITH_NOTHING_USED = {
     },
     "subscription_tier": "SuperGrok Heavy",
 }
+
+
+GEMINI_USAGE = {
+    "description": "Within each group, models share a weekly limit and a 5-hour limit.",
+    "groups": [
+        {
+            "name": "Gemini Models",
+            "description": "Models within this group: Gemini Flash, Gemini Pro",
+            "buckets": [
+                {
+                    "id": "gemini-weekly",
+                    "name": "Weekly Limit Remaining",
+                    "window": "weekly",
+                    "remaining_fraction": 0.75,
+                    "reset_time": "2026-11-05T19:41:42Z",
+                },
+                {
+                    "id": "gemini-5h",
+                    "name": "Five Hour Limit Remaining",
+                    "window": "5h",
+                    "remaining_fraction": 0.5,
+                    "reset_time": "2026-10-30T00:41:42Z",
+                },
+            ],
+        },
+        {
+            "name": "Claude and GPT models",
+            "buckets": [
+                {
+                    "id": "3p-weekly",
+                    "name": "Weekly Limit Remaining",
+                    "window": "weekly",
+                    "remaining_fraction": 1,
+                    "reset_time": "2026-11-05T20:16:36Z",
+                },
+            ],
+        },
+    ],
+}
+GEMINI_NO_TOKENS = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0}
+
+
+def gemini_answer() -> dict:
+    if SCENARIO == "signed_out":
+        return {"conversation_id": "", "status": "ERROR", "error": "authentication failed or timed out"}
+    if SCENARIO == "failed":
+        return {"conversation_id": "", "status": "ERROR", "error": "quota service unavailable for user-a@x.test"}
+    answer_from_env = os.environ.get("FAKE_GEMINI_ANSWER")
+    data = GEMINI_USAGE if answer_from_env is None else json.loads(answer_from_env)
+    return {
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "num_turns": 0,
+        "usage": GEMINI_NO_TOKENS,
+        "command": {"name": "usage", "data": data},
+    }
+
+
+def gemini_sign_in_log() -> str:
+    if SCENARIO in ("signed_out", "no_sign_in_logged"):
+        return "I1029 16:33:28.908302 1 auth.go:157] ChainedAuth: nothing\n"
+    emails = [os.environ.get("FAKE_GEMINI_EMAIL", "persona.a@example.test")]
+    if SCENARIO == "two_accounts":
+        emails.append("persona.b@example.test")
+    return "".join(
+        f"I1029 16:33:28.908319 1 server_oauth.go:224] applyAuthResult: email={email}, authMethod=consumer, "
+        "quotaProject=\n"
+        for email in emails
+    )
+
+
+def run_gemini() -> None:
+    arguments = sys.argv[1:]
+    log_file = arguments[arguments.index("--log-file") + 1]
+    record({"stdin": sys.stdin.read(), "cwd": os.getcwd()})
+    sys.stdout.write(json.dumps(gemini_answer()) + "\n")
+    sys.stdout.flush()
+    if SCENARIO == "never_exits":
+        time.sleep(30)
+    if SCENARIO == "closes_output_and_lingers":
+        os.close(sys.stdout.fileno())
+        time.sleep(30)
+    if SCENARIO == "chatty_after_answer":
+        sys.stdout.write("x" * (256 * 1024) + "\n")
+        sys.stdout.flush()
+    time.sleep(float(os.environ.get("FAKE_GEMINI_EXIT_DELAY", "0.2")))
+    if SCENARIO == "log_removed":
+        os.unlink(log_file)
+        return
+    if SCENARIO == "log_replaced_by_link":
+        os.unlink(log_file)
+        os.symlink(os.environ["FAKE_GEMINI_LINK_TARGET"], log_file)
+        return
+    with open(log_file, "a", encoding="utf-8") as handle:
+        handle.write(gemini_sign_in_log())
+    if SCENARIO == "leaves_a_process_holding_its_output":
+        subprocess.Popen(["/bin/sleep", "30"], start_new_session=True)
+    sys.exit(int(os.environ.get("FAKE_GEMINI_EXIT_STATUS", "0")))
 
 
 def stamped_with_this_process(logged: str) -> str:
@@ -225,6 +327,109 @@ def handle_grok(message: dict) -> None:
             reply({"jsonrpc": "2.0", "id": request_id, "result": {"config": GROK_CONFIG}})
 
 
+def _usage_report() -> dict:
+    """The shape ``grok usage --json`` prints for a plan window (grok 2.0)."""
+    return {
+        "status": "ok",
+        "plan": "Ultra",
+        "period": "weekly",
+        "usedPercent": 31,
+        "resetsAt": "2026-12-08T12:52:42Z",
+        "payAsYouGo": {"mode": "unlimited", "usedCents": 0},
+        "partialFailure": None,
+    }
+
+
+def _whoami_user_id() -> int:
+    """The Cursor user id ``grok whoami`` reports. ``whoami_switches`` changes it on the second call."""
+    if SCENARIO != "whoami_switches":
+        return int(os.environ.get("FAKE_GROK_USER_ID", "4242"))
+    counter = Path(str(RECORD) + ".whoami-count")
+    count = int(counter.read_text()) if counter.exists() else 0
+    counter.write_text(str(count + 1))
+    return 4242 if count == 0 else 4343
+
+
+def run_grok_whoami() -> None:
+    """Answer ``grok whoami --format json`` and exit. The body carries no token."""
+    if SCENARIO == "not_logged_in":
+        sys.stderr.write("Not logged in: synthetic-secret\n")
+        raise SystemExit(1)
+    if SCENARIO == "whoami_not_json":
+        sys.stdout.write("not-json synthetic-secret\n")
+        return
+    if SCENARIO == "whoami_unauthenticated":
+        sys.stdout.write(json.dumps({"status": "unauthenticated", "note": "synthetic-secret"}) + "\n")
+        return
+    if SCENARIO == "whoami_no_user":
+        sys.stdout.write(json.dumps({"status": "authenticated"}) + "\n")
+        return
+    if SCENARIO == "whoami_bool_id":
+        sys.stdout.write(json.dumps({"status": "authenticated", "userInfo": {"userId": True}}) + "\n")
+        return
+    body = {
+        "status": "authenticated",
+        "isAuthenticated": True,
+        "hasAccessToken": True,
+        "accessToken": "synthetic-whoami-secret",
+        "userInfo": {
+            "email": os.environ.get("FAKE_GROK_EMAIL", "signed-in@example.test"),
+            "userId": _whoami_user_id(),
+            "createdAt": "2026-09-20T16:12:07.900Z",
+        },
+    }
+    sys.stdout.write(json.dumps(body) + "\n")
+
+
+def run_grok_usage() -> None:
+    """Answer ``grok usage --json`` and exit. The agent protocol is not spoken on this path."""
+    change_the_login()
+    if SCENARIO == "silent":
+        time.sleep(30)
+        return
+    if SCENARIO == "not_signed_in":
+        sys.stderr.write("Error: Not signed in. To authenticate without a browser, run: grok login --device-code\n")
+        raise SystemExit(1)
+    if SCENARIO == "not_signed_in_late":
+        sys.stderr.buffer.write(b"x" * 8192 + b"Not signed in late-secret\n")
+        raise SystemExit(1)
+    if SCENARIO == "overflow":
+        report = json.dumps(_usage_report()).encode()
+        sys.stdout.buffer.write(report + b" " * (64 * 1024 - len(report)) + b"overflow-secret")
+        sys.stdout.flush()
+        return
+    if SCENARIO == "held_pipes":
+        held = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdin=subprocess.DEVNULL,
+            stdout=sys.stdout,
+            stderr=sys.stderr,
+            start_new_session=True,
+        )
+        record({"held_pid": held.pid})
+        sys.stdout.write(json.dumps(_usage_report()) + "\n")
+        sys.stdout.flush()
+        return
+    if SCENARIO == "billing_error":
+        sys.stderr.write("usage failed: synthetic-secret quoted by the CLI\n")
+        raise SystemExit(1)
+    if SCENARIO == "not_json":
+        sys.stdout.write("not-json synthetic-secret\n")
+        return
+    body = _usage_report()
+    if SCENARIO == "reshaped":
+        body.pop("usedPercent", None)
+        body["note"] = "synthetic-secret"
+    elif SCENARIO == "nothing_used":
+        body["usedPercent"] = 0
+    elif SCENARIO == "no_plan":
+        body.pop("plan", None)
+    elif SCENARIO == "managed":
+        body = {"status": "managedByTeam"}
+    sys.stderr.write("grok ERROR export failed\nNot signed in is not an error when the command succeeds\n")
+    sys.stdout.write(json.dumps(body) + "\n")
+
+
 def main() -> None:
     record(
         {
@@ -232,11 +437,35 @@ def main() -> None:
             "env": {
                 k: v
                 for k, v in os.environ.items()
-                if k.startswith(("CLAUDE", "ANTHROPIC", "CODEX_", "OPENAI_", "GROK_", "XAI_"))
+                if k.startswith(
+                    (
+                        "CLAUDE",
+                        "ANTHROPIC",
+                        "CODEX_",
+                        "OPENAI_",
+                        "GROK_",
+                        "XAI_",
+                        "AGY_",
+                        "ANTIGRAVITY_",
+                        "GEMINI_",
+                        "GOOGLE_",
+                        "JETSKI_",
+                    )
+                )
             },
             "user": os.environ.get("USER"),
+            "home": os.environ.get("HOME"),
         }
     )
+    if PROTOCOL == "gemini":
+        run_gemini()
+        return
+    if PROTOCOL == "grok" and len(sys.argv) > 1 and sys.argv[1] == "whoami":
+        run_grok_whoami()
+        return
+    if PROTOCOL == "grok" and len(sys.argv) > 1 and sys.argv[1] == "usage":
+        run_grok_usage()
+        return
     if SCENARIO == "exit_immediately":
         return
     if SCENARIO == "silent":

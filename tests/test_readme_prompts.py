@@ -93,10 +93,10 @@ class TestEveryPromptIsPresentAndForbidsTheDangerousThings:
 
 
 PROMPT_DIGESTS = {
-    "install": "65449ef45bc755a5f510bfcd5cdf22f02d770ab548225bb877c61281445eb586",
-    "repair": "bdeb24335421a69096ec831afbd89436203007ff7d9c787924d9757ef5118cda",
-    "account": "b202cf8f00ae02cae505893da8b327e43f3c9e9ed2333fd812fe9b08fd92e2a8",
-    "update": "e45da9f340c892c22d11ce5c92782a86ba237d18cd41210eca7485ff38f109ef",
+    "install": "7e6910868204283d787fbbd84dea13f6caac02b858edd15277c18270b1137885",
+    "repair": "9d79567226f0fcaff755e5fba80c27350b92675bea4f5d3ed4809cdd104dd70f",
+    "account": "83c670310f16f2800194ff7ce82bf41f2afc707bcb7cfedad9cf6d1eff32baae",
+    "update": "7b168704a3877fd7d3cbc4ba947f6fac8769d2b588729d1b1bd7746cbfa13288",
     "remove": "f182fc9e9f0a989686e77781dd5df0f4f44093ca8d0507a2a11278f741db02fc",
 }
 """SHA-256 of each prompt's exact text. A list of forbidden commands can never be complete (``python3 -c``,

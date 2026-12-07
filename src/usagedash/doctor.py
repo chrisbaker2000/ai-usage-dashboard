@@ -26,12 +26,13 @@ from pathlib import Path
 
 import httpx2
 
-from usagedash import agent
+from usagedash import __version__, agent
 from usagedash.agent import AgentPaths, AgentStatus, ServiceState
 from usagedash.api import HEALTH_PATH
-from usagedash.config import LOOPBACK_HOST, MAX_PORT, MIN_PORT, PORT_ENV, Settings
+from usagedash.config import LOOPBACK_HOST, MAX_PORT, MIN_PORT, PORT_ENV, Binaries, Settings
 from usagedash.errors import ConfigError, UsageDashError
 from usagedash.executables import checked_command, checked_executable, execution_environment, screened_path
+from usagedash.models import Provider
 from usagedash.private import (
     ensure_no_ancestor_lets_another_account_replace,
     what_lets_another_account_change,
@@ -504,6 +505,15 @@ def _logging_silenced() -> Generator[None]:
         logging.disable(previous)
 
 
+def _vendor_executables(binaries: Binaries) -> tuple[tuple[str, str], ...]:
+    """Each vendor command and the executable settings record for it.
+
+    The command is what doctor prints, and what ``checked_command`` looks up when a recorded path is gone.
+    Gemini's command is ``agy``.
+    """
+    return tuple((provider.command_name, getattr(binaries, provider.value)) for provider in Provider)
+
+
 def vendor_findings(settings: Settings, agent_path: str) -> list[Finding]:
     """Report how the agent would find each vendor CLI, by the resolution it uses when it starts one.
 
@@ -515,8 +525,7 @@ def vendor_findings(settings: Settings, agent_path: str) -> list[Finding]:
     """
     binaries = settings.binaries
     return [
-        _vendor_finding(name, executable, agent_path, Path.cwd())
-        for name, executable in (("claude", binaries.claude), ("codex", binaries.codex), ("grok", binaries.grok))
+        _vendor_finding(name, executable, agent_path, Path.cwd()) for name, executable in _vendor_executables(binaries)
     ]
 
 
@@ -622,7 +631,7 @@ def _vendor_finding(name: str, executable: str, agent_path: str, working_directo
 def path_findings(settings: Settings) -> list[Finding]:
     """Report the PATH directories ``agent install`` would leave off, and flag one that holds a vendor CLI."""
     binaries = settings.binaries
-    vendor_commands = [binaries.claude, binaries.codex, binaries.grok]
+    vendor_commands = [executable for _, executable in _vendor_executables(binaries)]
     try:
         omissions = agent.agent_path_omissions(vendor_commands)
         helper_problems = agent.helper_problems(vendor_commands, settings.data_dir)
@@ -708,7 +717,7 @@ def agent_path_findings(settings: Settings, agent_path: str) -> list[Finding]:
     """
     _, omitted = screened_path(agent_path, Path.cwd())
     binaries = settings.binaries
-    found = (shutil.which(command, path=agent_path) for command in (binaries.claude, binaries.codex, binaries.grok))
+    found = (shutil.which(executable, path=agent_path) for _, executable in _vendor_executables(binaries))
     holding = {str(Path(path).absolute().parent) for path in found if path is not None}
     omissions = [
         agent.PathOmission(str(directory), str(error), str(directory) in holding) for directory, error in omitted
@@ -1235,12 +1244,12 @@ def _shareable(text: str, home: Path) -> str:
 
 def render(findings: Sequence[Finding], home: Path) -> str:
     """Format findings as plain text, one block each, ending in a verdict, ready to paste into an issue."""
-    return _shareable(f"{_blocks(findings)}\n\n{_verdict(findings)}", home)
+    return _shareable(f"usagedash {__version__}\n\n{_blocks(findings)}\n\n{_verdict(findings)}", home)
 
 
 def render_agent_failure(paths: AgentPaths, port: int, home: Path) -> str:
     """Format the agent checks alone, for the message after an install that found nothing answering."""
-    return _shareable(_blocks(diagnose_agent(paths, port)), home)
+    return _shareable(f"usagedash {__version__}\n\n{_blocks(diagnose_agent(paths, port))}", home)
 
 
 def abbreviate_home(text: str, home: Path) -> str:

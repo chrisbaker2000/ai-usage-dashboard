@@ -5,9 +5,10 @@
 ![macOS](https://img.shields.io/badge/platform-macOS-8997a7.svg)
 ![Python 3.13+](https://img.shields.io/badge/python-3.13%2B-6b9ff5.svg)
 
-A local Mac dashboard for the Claude, Codex, and Grok subscription accounts you sign in on this
-computer. It shows quota windows and reset times, token use from this Mac's session files, and what
-those tokens would have cost at the vendors' published short-prompt API rates.
+A local Mac dashboard for the Claude, Codex, Grok, and Gemini subscription accounts you sign in on
+this computer. It shows quota windows and reset times, token use from this Mac's session files, and
+what those tokens would have cost at the vendors' published short-prompt API rates. Gemini quota is
+read from a standing login, not from the account signed in to `agy` in your normal home.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/dashboard-dark.png" />
@@ -21,7 +22,7 @@ _Real dashboard, synthetic demo accounts. Follows your Mac's light or dark appea
 - **Understand your usage.** Token history by account and model, with comparable retail API cost.
 - **Keep it local.** Your accounts and data stay on your Mac. No API key or frontend build required.
 
-[Install](#install) · [Troubleshoot](#troubleshooting) · [Add an account](#add-an-account) · [Security](SECURITY.md) · [Contribute](CONTRIBUTING.md)
+[Install](#install) · [Upgrade](#upgrade) · [Troubleshoot](#troubleshooting) · [Add an account](#add-an-account) · [Docs](docs/README.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md) · [Contribute](CONTRIBUTING.md)
 
 The page is served on this Mac only, at <http://127.0.0.1:8787>, by a launchd agent that keeps
 collecting while you are logged in. It is not a shared or hosted service. Each person runs their own
@@ -36,8 +37,9 @@ You need:
 - [uv](https://docs.astral.sh/uv/), and Python 3.13 or newer. `uv sync` creates `.venv` from the
   lockfile. If it cannot find Python 3.13, install that version and run it again.
 - The vendor CLIs for any standing logins you add, and the Grok CLI for working-login quota reads.
-  Check that each command you need (`claude`, `codex`, or `grok`) runs in this terminal. The page
-  shows all three products even when a CLI is absent.
+  Check that each command you need (`claude`, `codex`, `grok`, or `agy` for Gemini) runs in this
+  terminal. The page shows a product even when its CLI is absent. Gemini needs `agy`, and it is
+  added with `usagedash login gemini` rather than by signing in to the working home.
 
 Keep the clone out of Desktop, Documents, Downloads, and iCloud Drive: macOS can refuse to let a
 background agent read files there. A folder such as `~/Developer` is safe.
@@ -63,12 +65,12 @@ Do each step, check its result, and stop at the first failure you cannot fix by 
 7. Run `.venv/bin/usagedash open`.
 
 Rules:
-- Never read, print, copy, or send credentials: the contents of ~/.claude, ~/.codex, ~/.grok, the macOS keychain, the access-token file, or open-dashboard.html.
+- Never read, print, copy, or send credentials: the contents of ~/.claude, ~/.codex, ~/.grok, ~/.gemini, the macOS keychain, the access-token file, or open-dashboard.html.
 - Do not use sudo, edit the launchd property list by hand, run launchctl yourself, or change the repository's code.
 - Do not change file permissions yourself outside the repository folder. The usagedash commands make their own files (the config file, the agent's property list, the data folder) owner-only as they read or install them; that is expected. If a fix needs any other permission change, tell me what and why, and wait for me.
 - If you need something these steps do not cover, stop and ask me.
 
-When you finish, tell me: the last line of `usagedash doctor`, the address the dashboard is on, and which of the claude, codex, and grok CLIs doctor found.
+When you finish, tell me: the last line of `usagedash doctor`, the address the dashboard is on, and which of the claude, codex, grok, and agy CLIs doctor found.
 ```
 
 The agent runs these commands as you, so read the prompt before you paste it. The other prompts are
@@ -85,7 +87,7 @@ The AI usage dashboard in ~/Developer/ai-usage-dashboard is not working. Find ou
 3. Run `.venv/bin/usagedash open`.
 
 Rules:
-- Never read, print, copy, or send credentials: the contents of ~/.claude, ~/.codex, ~/.grok, the macOS keychain, the access-token file, or open-dashboard.html.
+- Never read, print, copy, or send credentials: the contents of ~/.claude, ~/.codex, ~/.grok, ~/.gemini, the macOS keychain, the access-token file, or open-dashboard.html.
 - Do not use sudo, edit the launchd property list by hand, run launchctl yourself, or change the repository's code.
 - Do not change file permissions yourself outside the repository folder. The usagedash commands make their own files (the config file, the agent's property list, the data folder) owner-only as they read or install them; that is expected. If a fix needs any other permission change, tell me what and why, and wait for me.
 - If a fix is not in the Troubleshooting section, stop and show me the doctor output instead of guessing.
@@ -96,7 +98,7 @@ When you finish, tell me what was wrong, what you changed, and the last line of 
 </details>
 
 <details>
-<summary>Prompt: add another Claude, Codex, or Grok account</summary>
+<summary>Prompt: add another Claude, Codex, Grok, or Gemini account</summary>
 
 Signing in is interactive and needs you, so this prompt has the agent set it up and check it, and has
 you run the sign-in yourself. In Claude Code, type `!` before a command to run it in the session.
@@ -104,13 +106,13 @@ you run the sign-in yourself. In Claude Code, type `!` before a command to run i
 ```text
 Help me add another account to the AI usage dashboard in ~/Developer/ai-usage-dashboard. Signing in is interactive and needs me, so never try to sign in for me and never ask for or handle a password, code, or token.
 
-1. Ask me which product (claude, codex, or grok) and a short name for this login: 1 to 32 characters from a-z, 0-9, and "-", starting with a letter or a digit.
-2. Check the vendor CLI runs with `<product> --version`. If it does not, tell me to install it and stop.
+1. Ask me which product (claude, codex, grok, or gemini) and a short name for this login: 1 to 32 characters from a-z, 0-9, and "-", starting with a letter or a digit.
+2. For claude, codex, or grok, check the vendor CLI runs with `<product> --version`. For gemini, check `agy --version`. If it does not, tell me to install it and stop.
 3. Tell me to run `.venv/bin/usagedash login <product> --name <name>` myself, in this folder, in a terminal I can see. Wait for me to say it finished.
 4. Then run `.venv/bin/usagedash doctor` and `.venv/bin/usagedash collect`, and tell me whether the new account reads ok.
 
 Rules:
-- Never read, print, copy, or send credentials: the contents of ~/.claude, ~/.codex, ~/.grok, the macOS keychain, the access-token file, or open-dashboard.html.
+- Never read, print, copy, or send credentials: the contents of ~/.claude, ~/.codex, ~/.grok, ~/.gemini, the macOS keychain, the access-token file, or open-dashboard.html.
 - Do not use sudo, edit the launchd property list by hand, run launchctl yourself, or change the repository's code.
 ```
 
@@ -124,10 +126,11 @@ Update the AI usage dashboard in ~/Developer/ai-usage-dashboard to the latest ve
 
 1. In that folder, verify it before anything else: `[ "$(git remote get-url origin)" = https://github.com/chrisbaker2000/ai-usage-dashboard.git ]` must exit 0 and print nothing (never print the remote's address, which can carry a credential), `git status --porcelain` must print nothing, and after `git fetch origin main`, `git merge-base --is-ancestor HEAD origin/main` must exit 0, which means the checkout holds no commit that is not on the repository's main branch. If any of the three fails, stop and tell me without showing the remote's address, and do not pull, sync, or run anything from that folder. Otherwise run `git merge --ff-only origin/main`. If it fails, stop and tell me.
 2. Run `uv sync`.
-3. Run `.venv/bin/usagedash agent install`, then run `.venv/bin/usagedash doctor` and read all of it whatever install's exit status was: an older process can answer the health check while the new agent has failed. If doctor reports a FAIL, follow the Troubleshooting section of README.md, then run both commands again until doctor reports no FAIL.
-4. Run `.venv/bin/usagedash open`.
+3. Run `.venv/bin/usagedash version`.
+4. Run `.venv/bin/usagedash agent install`, then run `.venv/bin/usagedash doctor` and read all of it whatever install's exit status was: an older process can answer the health check while the new agent has failed. If doctor reports a FAIL, follow the Troubleshooting section of README.md, then run both commands again until doctor reports no FAIL.
+5. Run `.venv/bin/usagedash open`.
 
-Never read, print, copy, or send credentials, and do not use sudo or change the repository's code. When you finish, tell me the last line of `usagedash doctor`.
+Never read, print, copy, or send credentials, and do not use sudo or change the repository's code. When you finish, tell me the version from step 3, the heading for that version in CHANGELOG.md, and the last line of `usagedash doctor`.
 ```
 
 </details>
@@ -172,7 +175,10 @@ how this browser is allowed to read the server. If it reports that nothing answe
 `.venv/bin/usagedash doctor`. A stopped agent does not write a page.
 
 The accounts already signed in as your working Claude (`~/.claude`), Codex (`~/.codex`), and Grok
-(`~/.grok`) logins are tracked with no extra step. The header says "Waiting for the first collection"
+(`~/.grok`) logins are tracked with no extra step. Gemini is not: polling `agy` in `~/.gemini`
+would start that CLI in your working home on every cycle. Add a Gemini account with
+`usagedash login gemini`. Once a standing Gemini login exists, token totals from `~/.gemini` are
+read too. The header says "Waiting for the first collection"
 until the first cycle finishes. Collection then repeats about every five minutes. **Refresh now**
 asks the running agent to collect again.
 
@@ -207,7 +213,7 @@ model with no published rate for a component that was used stays in the table, u
 and is left out of the dollar total. The figure is not the subscription charge. The rate assumptions
 are in [docs/known-limitations.md](docs/known-limitations.md).
 
-The rates come from a table in the code. **Check rates** reads the three vendors' pricing pages
+The rates come from a table in the code. **Check rates** reads the Claude, OpenAI, Gemini, and xAI pricing pages
 through [Firecrawl](https://www.firecrawl.dev) and stores the rates they state, so a new model gets a
 price and a changed price replaces the listed one. It needs a Firecrawl API key, stored once with
 `.venv/bin/usagedash rates set-key`; without one the button says so and nothing else changes. Under
@@ -224,8 +230,9 @@ command after an update. A browser reload keeps the previous copy of the page, a
 ## Add an account
 
 A working login is the account currently signed in to `claude`, `codex`, or `grok` in your normal
-home directory. An extra account is a **standing login**: its own home under the dashboard's data
-directory, read on the same schedule, without switching the account your terminal uses.
+home directory. Gemini has no working-login poll. An extra account is a **standing login**: its own
+home under the dashboard's data directory, read on the same schedule, without switching the account
+your terminal uses. A Gemini account is always a standing login.
 
 Run one login at a time, in a terminal you can see. The vendor CLI waits there until its own sign-in
 finishes. The dashboard does not ask for a password of its own.
@@ -234,11 +241,14 @@ finishes. The dashboard does not ask for a password of its own.
 .venv/bin/usagedash login claude --name work
 .venv/bin/usagedash login codex --name personal
 .venv/bin/usagedash login grok --name work
+.venv/bin/usagedash login gemini --name personal
 ```
 
 `--name` identifies the standing home. Use 1–32 characters from `a-z`, `0-9`, and `-`, starting with
 a letter or a digit. Omit it and the name is `standing`, so the home is `homes/claude-standing` (or
-`codex-` or `grok-`). Reusing a name signs that home in again. A new name creates a separate home.
+`codex-`, `grok-`, or `gemini-`). Reusing a name signs that home in again. A new name creates a
+separate home. For Gemini, `agy` opens with the login the home already has. Run `/logout` in `agy`
+first to sign that home in as another account. Quitting `agy` before signing in registers nothing.
 The vendor sign-in decides which account that home tracks, so two homes signed in to the same
 account still produce one card. Each home is
 `~/Library/Application Support/ai-usage-dashboard/homes/<tool>-<name>`.
@@ -254,6 +264,12 @@ has. A Claude standing login that shows "Claude Code reported no plan limits for
 probably signed in under another name by an earlier version: sign that home in again with the same
 `--name`.
 
+Gemini quota is read through `agy`, and only from a standing login. `usagedash login gemini` opens
+`agy` in the standing home. Sign in with the Google account to track, then quit `agy` without
+sending a message. `agy` keeps its login in the keychain under one fixed name, so each Gemini home
+gets a keychain of its own, `homes/gemini-<name>/Library/Keychains/usagedash.keychain-db`. The login
+keychain and the working `~/.gemini` login are left as they are.
+
 The dashboard reads a working credential and does not copy it or refresh it. Refreshing a working
 credential from outside the vendor CLI can sign that CLI out. A standing login lets the vendor CLI
 refresh its own isolated session. Quota reads do not spend model quota.
@@ -268,6 +284,7 @@ Run these from the repository directory.
 
 | Command                                   | What it does                                                             |
 | ----------------------------------------- | ------------------------------------------------------------------------ |
+| `.venv/bin/usagedash version`             | Print the version of this checkout.                                      |
 | `.venv/bin/usagedash open`                | Open the private page in your browser.                                   |
 | `.venv/bin/usagedash doctor`              | Check the whole installation and say what to fix. Starts nothing.        |
 | `.venv/bin/usagedash status`              | Print the latest stored quota readings.                                  |
@@ -276,7 +293,7 @@ Run these from the repository directory.
 | `.venv/bin/usagedash agent install`       | Install or replace the agent and start it.                               |
 | `.venv/bin/usagedash agent uninstall`     | Stop the agent and remove its property list. Data and logs stay.         |
 | `.venv/bin/usagedash serve`               | Run the server in the foreground. The agent is the normal way to run it. |
-| `.venv/bin/usagedash login <tool> --name` | Sign in an extra account. `<tool>` is `claude`, `codex`, or `grok`.      |
+| `.venv/bin/usagedash login <tool> --name` | Sign in an extra account. `<tool>` is `claude`, `codex`, `grok`, or `gemini`. |
 | `.venv/bin/usagedash rates set-key`       | Store a Firecrawl API key in the login keychain. The keychain tool asks. |
 | `.venv/bin/usagedash rates update`        | Fetch the vendors' rates now and print what changed.                     |
 | `.venv/bin/usagedash rates reset`         | Remove every fetched rate and price from the listed table again.         |
@@ -345,21 +362,23 @@ After editing the config file or a `USAGEDASH_*` override, run `.venv/bin/usaged
 and then `.venv/bin/usagedash open`. The running agent keeps the settings it loaded at startup,
 including the port.
 
-`[[claude]]`, `[[codex]]`, and `[[grok]]` add logins. Prefer `usagedash login` to writing those
-tables by hand. If a file already lists a product's logins on one line, the command cannot append a
-table and prints the entry to add to that list. Claude tables use `config_dir`. Codex and Grok
-tables use `home`. `mode` is `cli` for a standing login, which lets the vendor CLI refresh its own
-session. In `direct` mode the dashboard reads the home's current credential and does not refresh it.
-Grok still launches its CLI for quota reads while that access token has more than five minutes left.
-The three default homes are in direct mode.
+`[[claude]]`, `[[codex]]`, `[[grok]]`, and `[[gemini]]` add logins. Prefer `usagedash login` to
+writing those tables by hand. If a file already lists a product's logins on one line, the command
+cannot append a table and prints the entry to add to that list. Claude tables use `config_dir`.
+Codex, Grok, and Gemini tables use `home`. `mode` is `cli` for a standing login, which lets the
+vendor CLI refresh its own session. In `direct` mode the dashboard reads the home's current
+credential and does not refresh it. Grok still launches its CLI for quota reads while that access
+token has more than five minutes left. The Claude, Codex, and Grok default homes are in direct
+mode. Gemini has no default home and no direct mode.
 
-`[binaries]` overrides where `claude`, `codex`, and `grok` are found. The environment variables
-`USAGEDASH_CLAUDE_BINARY`, `USAGEDASH_CODEX_BINARY`, and `USAGEDASH_GROK_BINARY` override the file.
+`[binaries]` overrides where `claude`, `codex`, `grok`, and `agy` are found. The Gemini key is
+`gemini` and the command is `agy`. The environment variables `USAGEDASH_CLAUDE_BINARY`,
+`USAGEDASH_CODEX_BINARY`, `USAGEDASH_GROK_BINARY`, and `USAGEDASH_GEMINI_BINARY` override the file.
 After you move a CLI or change one of these, run `agent install` again from a terminal that can see
 the new binary. The agent keeps the paths it recorded at install time. A recorded file that has
 been removed is looked up by its file name on the agent's checked PATH. When that name is the
 release rather than the command, as with Claude's version file and Grok's download, the read uses
-`claude`, `codex`, or `grok` on that same PATH. The replacement is checked the same way as a path
+`claude`, `codex`, `grok`, or `agy` on that same PATH. The replacement is checked the same way as a path
 that is still present. Run `agent install` anyway so the recorded path and the agent's PATH match
 the binary you intend.
 
@@ -378,19 +397,35 @@ The page file and the token are owner-only. Do not copy `open-dashboard.html` to
 another account. Deleting `access-token`, then running `agent install` and `open`, issues a new
 token. Programs running as you can read the token and the database.
 
-## Update or remove
+## Upgrade
 
-From the repository directory, after pulling a new version:
+`usagedash version` prints the version of this checkout. The same version is the first line of
+`usagedash doctor` and the newest heading in [CHANGELOG.md](CHANGELOG.md). A release is the git tag
+`v` plus that version, created after the version is on `main`. The steps below, and what they do to
+a running agent and to the database, are in [docs/upgrading.md](docs/upgrading.md).
+
+From the repository directory:
 
 ```bash
-git pull
+git fetch origin main
+git merge --ff-only origin/main
 uv sync
+.venv/bin/usagedash version
 .venv/bin/usagedash agent install
+.venv/bin/usagedash doctor
 .venv/bin/usagedash open
 ```
 
-`agent install` replaces the running agent. `open` rewrites the page so the browser gets the new
-copy.
+Do not use `git pull`. A pull can merge history this checkout does not have, and printing the remote
+address can expose a credential stored in it. The update prompt under
+[Install](#install) checks the remote, a clean tree, and that this checkout has no commits of its
+own before it fast-forwards.
+
+`agent install` replaces the running agent. Until it does, the agent keeps running the code it
+started with. `open` rewrites the page. A browser reload keeps the previous copy. Your database,
+config, standing logins, and logs stay. Version 0.2.0 does not change the database schema. A later
+version that does will say so in the changelog and in the upgrade page. Try an unmerged branch
+against a scratch `USAGEDASH_DATA_DIR`, not the real data directory.
 
 To stop collection:
 
@@ -404,9 +439,10 @@ continues the same database.
 ## Troubleshooting
 
 **Start with `.venv/bin/usagedash doctor`**, run from the repository folder. It checks the platform,
-your settings, the data folder, the three vendor CLIs, the agent in launchd, whether the dashboard
-answers, and who holds the port if it does not. Every line starts with `ok`, `info`, `WARN`, or
-`FAIL`, and a `FAIL` names the command that fixes it. Fix the first `FAIL`, then run doctor again.
+your settings, the data folder, the `claude`, `codex`, `grok`, and `agy` CLIs, the agent in
+launchd, whether the dashboard answers, and who holds the port if it does not. The first line is
+the version. Each finding then starts with `ok`, `info`, `WARN`, or `FAIL`, and a `FAIL` names the
+command that fixes it. Fix the first `FAIL`, then run doctor again.
 When something is wrong it also prints the last lines of the agent's logs. It exits 1 if anything
 failed. It never starts, stops, installs, or removes anything and creates no files. Like every
 command that reads your config file and the agent's property list, it makes them owner-only if they

@@ -73,9 +73,12 @@ def describe_without_messages(error: BaseException) -> str:
 
 @dataclass(frozen=True, slots=True)
 class SourceBundle:
+    """A quota source, its timeline-dependent scanner, and an optional scan with independent identity."""
+
     source: QuotaSource
     scanner: TokenScanner | None
     position: int
+    independent_scanner: TokenScanner | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,41 +502,42 @@ class Collector:
     def _collect_tokens(self, bundle: SourceBundle) -> tuple[UsageDashError | None, int]:
         """Return ``(error, files read)`` for one source's token scan."""
         source_id = bundle.source.source_id
-        if bundle.scanner is None:
+        if bundle.scanner is None and bundle.independent_scanner is None:
             # Why: switching to CLI mode stops scanning, so an earlier token error is cleared.
             with self._database.connect() as conn:
                 db.clear_status(conn, source_id, STATUS_KIND_TOKENS)
             return None, 0
         now = self._now()
-        if source_id in self._login_unrecorded_since or source_id in self._boundary_blocked:
-            # Why: an unrecorded login would be credited to the previous account and then skipped.
-            held_back = TokenScanError("not scanned: who is logged in there could not be recorded")
-            with self._database.connect() as conn:
-                db.record_status(conn, source_id, STATUS_KIND_TOKENS, now, held_back)
-            return held_back, 0
         report = ScanReport()
         error: UsageDashError | None = None
-        try:
-            with self._database.connect() as conn:
-                resolver = build_account_resolver(db.active_timeline(conn, source_id))
-            report = bundle.scanner.scan(self._database, resolver, now, self._backfill_days)
-            if report.files_failed > 0:
-                error = TokenScanError(
-                    f"{report.files_failed} session file(s) unreadable; first: {report.first_failure}"
-                )
-            if report.malformed_records > 0:
-                logger.warning(
-                    "%s: skipped %d malformed usage record(s)", _source_ref(source_id), report.malformed_records
-                )
-        except Exception as caught:  # noqa: BLE001
-            # Why: same isolation boundary as quota collection; a scanner defect must not stop other sources.
-            if not isinstance(caught, UsageDashError):
-                logger.error(
-                    "Unexpected failure scanning tokens for %s\n%s",
-                    _source_ref(source_id),
-                    describe_without_messages(caught),
-                )
-            error = _reportable(caught)
+        for scanner, needs_login in ((bundle.scanner, True), (bundle.independent_scanner, False)):
+            if scanner is None:
+                continue
+            if needs_login and (source_id in self._login_unrecorded_since or source_id in self._boundary_blocked):
+                # Why: only this home's timeline is uncertain; an independent scanner never uses it.
+                error = TokenScanError("not scanned: who is logged in there could not be recorded")
+                continue
+            try:
+                resolver = build_account_resolver(())
+                if needs_login:
+                    with self._database.connect() as conn:
+                        resolver = build_account_resolver(db.active_timeline(conn, source_id))
+                report = report.merged(scanner.scan(self._database, resolver, now, self._backfill_days))
+            except Exception as caught:  # noqa: BLE001
+                # Why: a scanner defect must not stop an independent scan or another source.
+                if not isinstance(caught, UsageDashError):
+                    logger.error(
+                        "Unexpected failure scanning tokens for %s\n%s",
+                        _source_ref(source_id),
+                        describe_without_messages(caught),
+                    )
+                error = error or _reportable(caught)
+        if report.files_failed > 0:
+            error = error or TokenScanError(
+                f"{report.files_failed} session file(s) unreadable; first: {report.first_failure}"
+            )
+        if report.malformed_records > 0:
+            logger.warning("%s: skipped %d malformed usage record(s)", _source_ref(source_id), report.malformed_records)
         with self._database.connect() as conn:
             db.record_status(conn, source_id, STATUS_KIND_TOKENS, now, error)
         return error, report.files_read

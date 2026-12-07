@@ -1,7 +1,8 @@
 """Talk newline-delimited JSON to a vendor CLI running in its own headless protocol mode.
 
-Standing logins are read this way: the CLI authenticates with its own stored session and refreshes its own
-tokens, so this package never uses or writes a token for those accounts.
+Claude, Codex, and Gemini standing logins are read this way. Grok's quota read is ``grok usage
+--json`` (``grok_cli``), not this protocol. The CLI authenticates with its own stored session and
+refreshes its own tokens, so this package never uses or writes a token for those accounts.
 """
 
 import contextlib
@@ -95,6 +96,39 @@ class JsonLineProcess:
         except subprocess.TimeoutExpired:
             self._process.kill()
             self._process.wait()
+
+    def close_input(self) -> None:
+        """Close the child's input, so a CLI that would wait for a typed answer reads end of file instead."""
+        with contextlib.suppress(BrokenPipeError):
+            self._stdin.close()
+
+    def wait_for_exit(self, deadline: float) -> int:
+        """Wait until the child exits by itself and return its exit status.
+
+        A CLI that writes its log when it exits has to be let exit: stopping it on leaving the context
+        loses what it had not written. ``deadline`` is a ``time.monotonic()`` instant.
+
+        While the child runs, what it still writes to its output is read and dropped: the answer has been
+        taken already, and a child whose pipe is full blocks before it can exit. Draining ends when the
+        child exits or its output ends, whichever comes first; the wait never depends on the output
+        ending, which a process the child started may hold open.
+
+        Raises:
+            ProviderRequestError: if the child is still running at the deadline. Leaving the context
+                then stops it.
+        """
+        stdout = self._stdout
+        while self._process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderRequestError(f"{self._service} did not exit in time")
+            ready, _, _ = select.select([stdout], [], [], min(POLL_SECONDS, remaining))
+            if ready and os.read(stdout.fileno(), READ_CHUNK_BYTES) == b"":
+                break
+        try:
+            return self._process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise ProviderRequestError(f"{self._service} did not exit in time") from None
 
     def send(self, message: Mapping[str, Any]) -> None:
         """Write one message.

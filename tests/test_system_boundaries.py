@@ -54,7 +54,7 @@ from usagedash.errors import (
 )
 from usagedash.models import AccountIdentity, Provider, QuotaReading
 from usagedash.paths import directory_identity
-from usagedash.providers import claude_cli, codex_cli, grok_cli
+from usagedash.providers import claude_cli, codex_cli, gemini_cli, grok_cli
 from usagedash.providers.base import NoQuotaDataError
 from usagedash.providers.claude import keychain_account
 from usagedash.scanners.base import AccountResolver, ScanReport
@@ -3405,6 +3405,10 @@ class TestStandingLogins:
         listed = self.listed_source(provider, self.detour_to(settings, home, through), mode)
         settings.config_path.write_text(listed)
         load = self.loading(settings, tmp_path)
+        if provider is Provider.GEMINI and mode == "direct":
+            with pytest.raises(ConfigError, match='supports only mode = "cli"'):
+                load(settings.config_path)
+            return
         loaded = load(settings.config_path)
 
         if mode == "direct":
@@ -5000,7 +5004,12 @@ class TestCommandLine:
     def test_a_quota_read_names_its_vendor_command_when_the_pin_is_gone(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: Provider
     ) -> None:
-        module = {Provider.CLAUDE: claude_cli, Provider.CODEX: codex_cli, Provider.GROK: grok_cli}[provider]
+        module = {
+            Provider.CLAUDE: claude_cli,
+            Provider.CODEX: codex_cli,
+            Provider.GROK: grok_cli,
+            Provider.GEMINI: gemini_cli,
+        }[provider]
         captured: dict[str, object] = {}
 
         def refuse(command: list[str], **kwargs: object) -> None:
@@ -5008,7 +5017,16 @@ class TestCommandLine:
             captured["fallback_name"] = kwargs["fallback_name"]
             raise ConfigError("stopped")
 
-        monkeypatch.setattr(module, "JsonLineProcess", refuse)
+        if provider is Provider.GROK:
+
+            def refuse_command(command: list[str], _env: object, _cwd: object, **kwargs: object) -> None:
+                captured["command"] = command
+                captured["fallback_name"] = kwargs["fallback_name"]
+                raise ConfigError("stopped")
+
+            monkeypatch.setattr(grok_cli, "checked_command", refuse_command)
+        else:
+            monkeypatch.setattr(module, "JsonLineProcess", refuse)
         pinned = str(tmp_path / "versions" / "removed")
         if provider is Provider.CLAUDE:
             source = claude_cli.ClaudeCliSource(
@@ -5019,12 +5037,21 @@ class TestCommandLine:
             )
         elif provider is Provider.CODEX:
             source = codex_cli.CodexCliSource(tmp_path, [pinned])
+        elif provider is Provider.GEMINI:
+            source = gemini_cli.GeminiCliSource(tmp_path, [pinned])
+            monkeypatch.setattr(gemini_cli, "unlock_home_keychain", lambda _home: None)
         else:
-            source = grok_cli.GrokCliSource(tmp_path, [pinned])
+            source = grok_cli.GrokCliSource(tmp_path, [pinned], base_environment={"PATH": "/usr/bin:/bin"})
+            (tmp_path / "auth.json").write_text("{}")
             monkeypatch.setattr(source, "_signed_in_login", lambda: object())
-        with pytest.raises(ConfigError, match="stopped"):
+        expected_error = ProviderRequestError if provider is Provider.GROK else ConfigError
+        expected_match = "cannot start Grok CLI: stopped" if provider is Provider.GROK else "stopped"
+        with pytest.raises(expected_error, match=expected_match):
             source.read_quota(datetime.now(UTC))
-        assert captured == {"command": [pinned, *module.CLI_ARGUMENTS], "fallback_name": provider.value}
+        arguments = list(grok_cli.USAGE_ARGUMENTS if provider is Provider.GROK else module.CLI_ARGUMENTS)
+        if provider is Provider.GEMINI:
+            arguments += ["--log-file", str(tmp_path.resolve() / gemini_cli.READ_LOG_FILE_NAME)]
+        assert captured == {"command": [pinned, *arguments], "fallback_name": provider.command_name}
 
     def test_login_starts_the_vendor_command_when_the_recorded_file_is_gone(
         self, data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -5376,7 +5403,7 @@ class TestCommandLine:
         real_which = shutil.which
 
         def without_grok(command: str, *args: Any, **kwargs: Any) -> str | None:
-            return None if command == "grok" else real_which(command, *args, **kwargs)
+            return None if command in ("grok", "agy") else real_which(command, *args, **kwargs)
 
         monkeypatch.setattr(shutil, "which", without_grok)
         monkeypatch.setattr(agent, "is_loaded", lambda _paths: False)
@@ -5397,6 +5424,8 @@ class TestCommandLine:
         late_cli.touch()
         late_cli.parent.chmod(0o777)
         assert load_settings(env=overrides, home=tmp_path).binaries.grok == "grok"
+        assert overrides["USAGEDASH_GEMINI_BINARY"] == "agy"
+        assert load_settings(env=overrides, home=tmp_path).binaries.gemini == "agy"
 
     def test_agent_install_pins_a_cli_in_a_directory_only_the_administrators_group_can_write(
         self, data_dir: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -5689,7 +5718,12 @@ class TestCommandLine:
             "USAGEDASH_DATA_DIR": str(data_dir),
             "USAGEDASH_PORT": "9001",
         }
-        assert set(pinned) <= {"USAGEDASH_CLAUDE_BINARY", "USAGEDASH_CODEX_BINARY", "USAGEDASH_GROK_BINARY"}
+        assert set(pinned) <= {
+            "USAGEDASH_CLAUDE_BINARY",
+            "USAGEDASH_CODEX_BINARY",
+            "USAGEDASH_GROK_BINARY",
+            "USAGEDASH_GEMINI_BINARY",
+        }
         assert "http://127.0.0.1:9001" in capsys.readouterr().out
         assert "UNRELATED_SECRET" not in overrides
 
@@ -5804,6 +5838,7 @@ class TestCommandLine:
         data_dir.mkdir(parents=True, exist_ok=True)
         (data_dir / "config.toml").write_text(
             f'[binaries]\nclaude = "{tools / "claude"}"\ncodex = "{tools / "codex"}"\ngrok = "{tools / "grok"}"\n'
+            f'gemini = "{tools / "agy"}"\n'
         )
 
         def record_install(paths: agent.AgentPaths, working_directory: Path, executables: Any, overrides: Any) -> None:
@@ -5813,11 +5848,17 @@ class TestCommandLine:
 
         assert cli.main(["agent", "install"]) == 0
 
-        assert installed["executables"] == [str(tools / "claude"), str(tools / "codex"), str(tools / "grok")]
+        assert installed["executables"] == [
+            str(tools / "claude"),
+            str(tools / "codex"),
+            str(tools / "grok"),
+            str(tools / "agy"),
+        ]
         assert {name: value for name, value in installed["overrides"].items() if name.endswith("_BINARY")} == {
             "USAGEDASH_CLAUDE_BINARY": str(tools / "claude"),
             "USAGEDASH_CODEX_BINARY": str(tools / "codex"),
             "USAGEDASH_GROK_BINARY": str(tools / "grok"),
+            "USAGEDASH_GEMINI_BINARY": str(tools / "agy"),
         }
 
     def test_a_cli_this_shell_did_not_find_is_pinned_to_checked_path_lookup(self) -> None:
@@ -5837,6 +5878,27 @@ class TestCommandLine:
         assert (server.config.host, server.config.port) == ("127.0.0.1", 9002)
         assert server.config.access_log is False
         assert (data_dir / "access-token").stat().st_mode & 0o777 == 0o600
+
+    def test_serve_gives_the_app_a_rate_updater_that_reads_the_firecrawl_key_from_the_keychain(
+        self, data_dir: Path, monkeypatch: pytest.MonkeyPatch, servers: list[ServerThatReturnsAtOnce]
+    ) -> None:
+        given: dict[str, Any] = {}
+        original_app = cli.create_app
+
+        def recording_app(*args: Any, **kwargs: Any) -> FastAPI:
+            given.update(kwargs)
+            return original_app(*args, **kwargs)
+
+        monkeypatch.setattr(cli, "create_app", recording_app)
+        monkeypatch.setattr(credentials.subprocess, "run", FakeRun(returncode=44))
+
+        assert cli.main(["serve"]) == 0
+
+        assert len(servers) == 1
+        # Why calling it proves the wiring: with no key stored, the updater serve bound must get as far
+        # as asking the keychain, and say which command stores a key. Without one the page gets a 503.
+        with pytest.raises(CredentialUnavailableError, match=r"usagedash-firecrawl.*`usagedash rates set-key`"):
+            given["rate_updater"]()
 
     def test_interrupting_the_running_server_shuts_it_down_and_exits_with_the_interrupt_status(
         self, real_server: list[uvicorn.Server], capsys: pytest.CaptureFixture[str]

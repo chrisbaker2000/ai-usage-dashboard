@@ -29,7 +29,10 @@ When changing CI job names, update the required status checks in the ruleset at 
 4. Scan reachable Git history with `gitleaks git . --log-opts=--all --redact=100`.
 5. Regenerate README screenshots with `npm run screenshot` when the design changes. These use only
    synthetic accounts. Never commit a live screenshot, private bootstrap page, database, or login home.
-6. Merge through a PR, then create a version tag and GitHub release with changes and compatibility notes.
+6. Merge through a PR. The version in `src/usagedash/__init__.py`, `pyproject.toml`, and the newest
+   `CHANGELOG.md` heading are the same string. After that commit is on `main`, create the git tag
+   `v` plus that version. The GitHub release notes are that changelog section. Do not tag a pull
+   request branch.
 
 The repository is the installation source. No package registry publishing or hosted dashboard is configured.
 

@@ -19,7 +19,7 @@ import pwd
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, tzinfo
 
 import httpx2
 
@@ -120,8 +120,12 @@ def store_key_interactively() -> None:
         raise CredentialUnavailableError(f"the keychain tool exited {completed.returncode} without storing the key")
 
 
-def fetched_rate_table(rows: Sequence[FetchedRateRow]) -> tuple[RateTable, str | None]:
-    """Return the stored fetched rates as a rate table, and the day of the latest one, if there is any."""
+def fetched_rate_table(rows: Sequence[FetchedRateRow], zone: tzinfo = UTC) -> tuple[RateTable, str | None]:
+    """Return the stored fetched rates as a rate table, and the day the newest was read, if there is any.
+
+    The day is the one in ``zone``: the page shows it beside a report bucketed in the viewer's time
+    zone, and an evening check west of UTC would otherwise be dated the next day.
+    """
     table: dict[tuple[Provider, str], Rates] = {}
     latest: datetime | None = None
     for row in rows:
@@ -131,7 +135,7 @@ def fetched_rate_table(rows: Sequence[FetchedRateRow]) -> tuple[RateTable, str |
             continue
         table[(provider, row.model)] = Rates(row.input_rate, row.cache_read_rate, row.cache_write_rate, row.output_rate)
         latest = row.fetched_at if latest is None else max(latest, row.fetched_at)
-    return table, None if latest is None else in_utc(latest).date().isoformat()
+    return table, None if latest is None else in_utc(latest).astimezone(zone).date().isoformat()
 
 
 def _page_markdown(client: httpx2.Client, key: str, url: str) -> str:
@@ -169,7 +173,7 @@ def _changes(provider: Provider, read: Mapping[str, Rates], in_use: RateTable) -
 def _update_page(
     database: Database, client: httpx2.Client, key: str, provider: Provider, checked_at: datetime
 ) -> PageOutcome:
-    read = read_rates(provider, _page_markdown(client, key, RATE_PAGES[provider].url))
+    read = read_rates(provider, _page_markdown(client, key, RATE_PAGES[provider].url), on=in_utc(checked_at).date())
     rows = [
         FetchedRateRow(
             provider.value, model, rates.input, rates.cache_read, rates.cache_write, rates.output, checked_at

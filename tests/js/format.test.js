@@ -400,7 +400,7 @@ describe('what a rate update tells the page', () => {
       pages: [
         page({
           changes: [
-            { model: 'claude-fable-5-2', previous: null, fetched: rates },
+            { model: 'claude-fable-6-1', previous: null, fetched: rates },
             {
               model: 'claude-opus-5',
               previous: { input: '5000000', cache_read: '500000', cache_write: '6250000', output: '25000000' },
@@ -422,10 +422,28 @@ describe('what a rate update tells the page', () => {
     assert.equal(
       summary,
       'Rates checked. Claude has 1 newly priced and 1 changed: ' +
-        'claude-fable-5-2 (input $8, cache read $0.2, cache write $10, output $40); ' +
+        'claude-fable-6-1 (input $8, cache read $0.2, cache write $10, output $40); ' +
         'claude-opus-5 (input $5 → $4, cache write $6.25 → $5). ' +
         'Grok has 1 newly priced and 1 changed: grok-5 (input $2, cache read $0.5, output $6); ' +
         'grok-4.7 (cache write $0.125 → none). Codex has no change.',
+    );
+  });
+
+  it('counts only what there is: newly priced alone, and changed alone', () => {
+    const cheaper = { ...rates, input: '7000000' };
+
+    assert.equal(
+      rateUpdateSummary({
+        pages: [page({ changes: [{ model: 'claude-fable-6-1', previous: null, fetched: rates }] })],
+      }),
+      'Rates checked. Claude has 1 newly priced: ' +
+        'claude-fable-6-1 (input $8, cache read $0.2, cache write $10, output $40).',
+    );
+    assert.equal(
+      rateUpdateSummary({
+        pages: [page({ changes: [{ model: 'claude-fable-5-2', previous: rates, fetched: cheaper }] })],
+      }),
+      'Rates checked. Claude has 1 changed: claude-fable-5-2 (input $8 → $7).',
     );
   });
 

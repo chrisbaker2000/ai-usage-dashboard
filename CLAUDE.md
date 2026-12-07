@@ -1,9 +1,13 @@
 # AI usage dashboard
 
-Local dashboard for quota windows, reset times, and token usage for the Claude, Codex, and Grok
+Local dashboard for quota windows, reset times, and token usage for the Claude, Codex, Grok, and Gemini
 subscription accounts signed in on this Mac. Python 3.13 package `usagedash` + SQLite + a static page,
-run by a launchd agent on `127.0.0.1:8787`. Install and everyday use: `README.md`. Accepted behavior:
-`docs/known-limitations.md`.
+run by a launchd agent on `127.0.0.1:8787`. Reader docs: `README.md` and `docs/README.md`. Accepted
+behavior: `docs/known-limitations.md`.
+
+When a change alters behaviour, setup, commands, configuration, architecture, or what is available
+versus planned, update the page named in the table at the top of `docs/development.md`. Keep this
+file as the decision record. Do not paste the guides into it.
 
 ## Commands
 
@@ -19,6 +23,7 @@ prettier --write src/usagedash/static tests/js package.json
 .venv/bin/usagedash serve
 .venv/bin/usagedash open
 .venv/bin/usagedash doctor
+.venv/bin/usagedash version
 .venv/bin/usagedash login claude --name work
 .venv/bin/usagedash rates set-key                          # store the Firecrawl key in the login keychain
 .venv/bin/usagedash rates update                           # fetch the vendors' rates; `rates reset` undoes it
@@ -35,9 +40,11 @@ stylesheet and the modules inline, so a browser reload alone keeps the old copie
 
 | Module                                 | Responsibility                                                                                      |
 | -------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `config.py`                            | Settings from defaults ← TOML ← env. Default homes are always tracked; `[[tool]]` tables add logins |
+| `config.py`                            | Settings: defaults ← TOML ← env. Default homes tracked (Gemini has none); `[[tool]]` adds logins    |
 | `providers/{claude,codex,grok}.py`     | Direct-mode sources: read the CLI's live credential, never modify it; Grok usage via its CLI reader |
-| `providers/{claude,codex,grok}_cli.py` | CLI-mode sources for standing logins: ask the vendor CLI over its stdio protocol                    |
+| `providers/{claude,codex,grok}_cli.py` | CLI-mode sources for standing logins: ask the vendor CLI in that home                              |
+| `providers/gemini_cli.py`              | Gemini standing logins: one `agy -p /usage` run per read; identity from that run's own log          |
+| `home_keychain.py`                     | A standing home's own macOS keychain, for a CLI that stores its login under a fixed keychain name   |
 | `rpc.py`                               | JSON-lines child-process client used by CLI mode                                                    |
 | `scanners/`                            | Token usage from local session files (incremental, idempotent per file)                             |
 | `collector.py`                         | One cycle: read quota → record who is logged in → scan tokens. Per-source isolation, 429 backoff    |
@@ -62,9 +69,11 @@ stylesheet and the modules inline, so a browser reload alone keeps the old copie
 
 - **Never refresh or copy a CLI's credential.** Refresh tokens rotate; refreshing from outside logs the
   CLI out. Direct mode reads the live access token read-only; CLI mode lets the vendor CLI authenticate.
-- **Standing logins use CLI mode**, each in its own home under the data directory. All three vendor
+- **Standing logins use CLI mode**, each in its own home under the data directory. All four vendor
   CLIs expose a no-model-call read: Claude `get_usage` control request, Codex `account/rateLimits/read`,
-  Grok `_x.ai/billing` (verified 2026-10-03 on claude 2.1.288, codex 0.160.0, grok 1.0.46).
+  Grok `grok usage --json` (verified 2026-12-02 on grok 2.0.6; through grok 1.0.46 the read was
+  `_x.ai/billing`, which 2.0 does not implement), and
+  Antigravity `agy -p /usage` (verified 2026-10-29 on agy 1.4.10).
 - **A Claude answer without its `limits` list is read from the fixed fields and `model_scoped`**
   (`claude._windows_from_legacy_fields`). Both paths use `claude._weekly_scoped`. A `model_scoped`
   entry is dropped only when a fixed field states the same limit; entries that share a key are all
@@ -72,8 +81,36 @@ stylesheet and the modules inline, so a browser reload alone keeps the old copie
   `ProviderRequestError`, not a schema error.
 - **Working logins stay in direct mode.** CLI mode in `~/.claude` runs every user hook on each poll.
   Grok's direct source takes usage only from its CLI reader (`grok.GrokSource`), and only while the
-  working token passes `validation.AccessToken` and is unexpired (`grok._token_is_valid`), so that
-  CLI has nothing to refresh. An expired token is `CredentialExpiredError` until Grok is next used.
+  credential that CLI would refresh passes `validation.AccessToken` and is unexpired
+  (`grok._token_is_valid`), so that CLI has nothing to refresh. When the auth file holds a Cursor
+  hub session (`cursor::`, `grok.cursor_hub_session`), that session's token is the one checked, even
+  if the xAI access token has expired: `grok usage` does not refresh the xAI credential while the
+  hub token is valid (grok 2.0.6, 2026-12-02). With no hub session, the xAI token is the one that
+  must be unexpired, because that is the credential an older CLI refreshes. A hub read that cannot
+  see the auth file is not "no hub": it is `CredentialUnavailableError` and the CLI is not started.
+  A `cursor::` entry is
+  not a Grok account (`grok.current_auth_entry` skips it before validation). While that session is
+  what authenticates `grok usage`, the account is whoever `grok whoami --format json` names
+  (`grok_cli._account_from_whoami`), which can be a different person from the xAI member left in
+  the same file (grok 2.0.7, 2026-12-02). The whoami user id is stored, and an account already
+  known by that email keeps its row (`db._rekey_grok_account_known_by_email`). A home with no hub
+  session has no current login (`GrokCliSource.current_identity`); a usage read is stored under
+  the xAI member only when that absence is confirmed before and after the read. A hub that cannot
+  be read, or whose token the CLI would refresh, is not reported as that member
+  (`GrokSource._account_the_reader_names`). A login that was recorded and never measured is left
+  off the page once no source still has it (`projection._keeps_its_card`). The Cursor hub identity
+  stored before that skip is that case. An expired token the CLI would refresh is
+  `CredentialExpiredError` until Grok is next used.
+- **A Grok quota read runs its background service in a private directory.** `grok usage` and
+  `grok whoami` start a short-lived agent host. When `GROK_HOME` is the account home, that host
+  seeds every stored session, takes the MCP lease, and on exit closes the local sessions
+  (grok 2.0.7, 2026-12-04). The quota child sets `GROK_HOME` to a private directory under the data
+  directory (`grok_cli.quota_state_directory`), `GROK_AUTH_PATH` to that account's `auth.json`, and
+  turns off hosted MCP, the session registry, and the scans of other tools' MCP servers, sessions,
+  and hooks (`grok_cli.quota_environment`). The auth file is read in place and not copied.
+  `usagedash login grok` still uses the account home (`grok_cli.cli_environment`). Verified on grok
+  2.0.7: the private service seeds no sessions, reports hosted MCP off because of the environment,
+  and leaves the account home's auth file, MCP auth store, and session registry unchanged.
 - **One collection at a time, across processes.** `collector.lock` in the data directory is held with
   `flock` for the whole cycle; the agent and a manual `usagedash collect` would otherwise both add the
   same tokens, because scanners read positions and store usage in separate transactions.
@@ -87,7 +124,9 @@ stylesheet and the modules inline, so a browser reload alone keeps the old copie
   have been used since, so it can earn `VERIFY` but never `SWITCH`, and an active account without a
   current reading gets `UNKNOWN`, not a headroom figure (`AccountView.is_confirmed`).
 - **`usagedash login` registers after a successful sign-in**, never before, so a failed sign-in
-  adds no registered login and does not restart the agent. The prepared home and lock file may
+  adds no registered login and does not restart the agent. agy has no login command and exits 0
+  when quit before signing in, so a Gemini sign-in counts only once the home's keychain holds the
+  agy item (`standing._refuse_a_gemini_session_that_stored_no_login`). The prepared home and lock file may
   remain; a retry still ends with the login in the config. The running agent is
   restarted only when it serves this same data directory and config file (`cli._same_dashboard`,
   both through `paths.same_directory`, so another spelling of one directory matches). The port is
@@ -131,11 +170,13 @@ stylesheet and the modules inline, so a browser reload alone keeps the old copie
   directly inside its private debug directory; a safely missing log is accepted. The complete link
   chain, target ancestry, ownership and ACLs are checked. Codex's `tmp/arg0/*/apply_patch`, `applypatch`
   and `codex-execve-wrapper` may target only checked executable regular files; execute-only binaries
-  use the shared no-open checks. All other links, including credential/configuration redirects,
-  remain refused. Unsafe or unexaminable targets stop sign-in before config changes. These layouts
-  were verified through metadata only; interactive isolated sign-in is still unverified.
-- **A source and a scan store one resolved directory** (`paths.directory_identity`). Codex and Grok
-  keep that path as the home, and each scanner keeps it as the directory it reads. The stored name
+  use the shared no-open checks. agy's `.gemini/antigravity-cli/cli.log` gets the same checks as
+  `debug/latest`, into its own `log` directory (`standing._VENDOR_LOG_LINKS`). All other links,
+  including credential/configuration redirects, remain refused. Unsafe or unexaminable targets stop
+  sign-in before config changes. These layouts were verified through metadata only; interactive
+  isolated sign-in is still unverified.
+- **A source and a scan store one resolved directory** (`paths.directory_identity`). Codex, Grok, and
+  Gemini keep that path as the home, and each scanner keeps it as the directory it reads. The stored name
   is the directory entry's, so the next run configured as `home/../home`, through a symbolic link,
   or with only the letter case changed keeps the source id, the cursors, and the login. A second
   listing that reaches that home through a missing component or a file is refused. Claude's source
@@ -143,9 +184,11 @@ stylesheet and the modules inline, so a browser reload alone keeps the old copie
   `ClaudeSourceConfig.is_default_home` still keeps the default `~/.claude` from being passed as
   `CLAUDE_CONFIG_DIR`.
 - **A vendor CLI child inherits none of its own vendor's variables** (`rpc.child_environment`):
-  `CLAUDE*`/`ANTHROPIC_*`, `CODEX_*`/`OPENAI_*`, `GROK_*`/`XAI_*`, dropped by prefix for reads and for
-  the interactive login alike. Each CLI takes a credential or another home from such a variable ahead
-  of the login in the home it is pointed at, and the identity is read from that home.
+  `CLAUDE*`/`ANTHROPIC_*`, `CODEX_*`/`OPENAI_*`, `GROK_*`/`XAI_*`, and for agy `AGY_*`/`ANTIGRAVITY_*`/
+  `CLOUDSDK_*`/`GCLOUD_*`/`GEMINI_*`/`GOOGLE_*`/`JETSKI_*`, dropped by prefix for reads and for the
+  interactive login alike. Each CLI takes a credential or another home from such a variable ahead of
+  the login in the home it is pointed at, and the identity is read from that home (for Gemini, from
+  what that run logged as signing in with that home's login).
 - **A Claude keychain item is named by service and account** (`credentials.KeychainItem`,
   `claude.keychain_account`). Claude Code reads its login with
   `security find-generic-password -a "$USER" -s <service>` (2.1.294, 2.1.295), and `security` given
@@ -369,8 +412,8 @@ ValidError` passing it, because a type name cannot be told from a value by its s
   and working directory, applies `executables.canonical_executable`, then passes the canonical target
   to process creation. A recorded path that is no longer on disk is looked up by its file name on
   that checked PATH. When that name is absent, a quota read or `usagedash login` looks up the vendor
-  command (`claude`, `codex`, or `grok`) on the same PATH: Claude's version file and Grok's download
-  are named for the release, not the command. The file name still wins when it is present. A
+  command (`claude`, `codex`, `grok`, or `agy`: `Provider.command_name`) on the same PATH: Claude's
+  version file and Grok's download are named for the release, not the command. The file name still wins when it is present. A
   replacement is accepted only when the same canonical check passes. The replacement warning
   is recorded only after that acceptance (`executables._note_accepted_pin_replacement`). The recorded path wins
   while any entry is there, including a dangling link. An omitted child-PATH directory is logged
@@ -537,32 +580,88 @@ ValidError` passing it, because a type name cannot be told from a value by its s
 - **Every token total comes from one query** (`db.token_usage`), filtered once in `tokens.py`, so the
   chart series, per-model totals, and per-provider totals cannot disagree.
 - **Retail API cost is the published short-prompt standard rate** (`pricing.py`, the listed table or
-  a fetched rate), attached in `api._token_report_json` and not inside `build_token_report`. Costs are integer microdollars,
-  rounded half up once per model row; an account total is the sum of those rows. The page then shows
+  a fetched rate), attached in `api._token_report_json` and not inside `build_token_report`. Costs
+  are integer microdollars, rounded half up once per model row; an account total is the sum of
+  those rows. The page then shows
   each figure to the nearest dollar, and the all-accounts row adds those rounded figures. A used
   component with no published rate leaves the whole model out of the dollar total. Reasoning is part
   of output and is not priced again. The assumptions are in `docs/known-limitations.md`.
+  Antigravity ids on the Gemini account are priced by `pricing._priced_as`: the longest
+  published Gemini or Claude id the stored name starts with at a hyphen
+  (`pricing._longest_priced_prefix`). An exact rate for the full stored id wins, listed or
+  fetched. A leftover segment of `lite`, `fast`, `build`, or `preview`, or a segment that
+  contains a digit, stays unpriced, so a different product or a longer model number is not
+  given the shorter rate. A Claude id stored on the Gemini account, including dots
+  (`claude-opus-5.5`), uses Claude's rate the same way. Dots become hyphens, then a dated
+  snapshot is resolved before the prefix search. An exact rate for the stored id wins,
+  including a rate for the dated id when one effort word follows it. Otherwise
+  `claude-haiku-4-5-20251001-low` uses `claude-haiku-4-5`. A date after another
+  word, such as `claude-opus-5-5-tiered-20261001`, stays unpriced. A Codex, Grok, or Claude
+  account row
+  does not use this prefix. `unknown` stays unpriced. Do not strip these suffixes in
+  `scanners.gemini.normalize_model` or bump the Gemini parser version: already-stored rows keep the
+  name Antigravity wrote, the same way `grok-4.7-build` keeps its name.
 - **A fetched rate replaces the listed one for its model; nothing fetches on a schedule.** The page's
   Check rates button (`POST /api/rates/update`) and `usagedash rates update` run
   `rate_updates.update_rates`: one Firecrawl scrape per vendor pricing page, as markdown, with
   `maxAge: 0`. Rates are stored per provider and model (`fetched_rates`), and
   `pricing.rate_in_use` prefers a stored rate to the listed table. A model a page stops listing
   keeps its rate. `usagedash rates reset` clears them. One rate per model prices every hour shown;
-  there is no rate history. This is the only request to a host that is not a vendor's own, and it
-  holds a public URL and the Firecrawl key, nothing about an account.
+  there is no rate history. These are the only requests to a host that is not a vendor's own, four
+  for each check, and each holds a public URL and the Firecrawl key, nothing about an account. A
+  page that cannot be fetched
+  or read is reported in its own outcome and leaves that vendor's stored rates as they were; the
+  other pages are still stored.
 - **A pricing page is read by its table headings, in code, and refused whole when they are not
-  there** (`rate_pages.py`). Firecrawl's model-based JSON extraction was tried on 2026-11-10 and
-  withdrawn: it returned a price as a sentence, `null` where the page stated a price, and one xAI
-  model of eight. Do not bring it back to survive a layout change; fix the reader and add the page's
-  new shape to `tests/test_rates.py`. A price cell must start with a dollar amount that does not run
-  on into a digit, a point, or a comma, so `$5.0000001` and `$1,000` are refused, not shortened.
-  Nothing is skipped by its shape: a row needs one cell per column and a model name, a heading may
-  not repeat, and a table line needs both outer delimiters (`_require_width`,
-  `_is_broken_table_line`). The two rows passed over are named by their text
-  (`_CLAUDE_SECTION_LABELS`, `_CLAUDE_LONG_PROMPT`). A new kind of row a vendor adds is added there
-  by name; do not go back to skipping by cell count, which reported a page as read while a model
-  kept its old rate. A model a page omits altogether keeps its rate; `docs/known-limitations.md`
-  ("Fetched rates") records why that is accepted.
+  there** (`rate_pages.py`). The Claude and xAI readers each find one table by its exact heading
+  row. The OpenAI reader takes every table under the label `Standard`, and each must be a known
+  one, told by its heading row, the first row that is not the `Prompt caching` group row
+  (`_openai_header`). A model table must hold `Model`, `Input`, and `Output`, may hold the other
+  headings in `_OPENAI_KNOWN`, and may hold nothing else and no name twice, so a renamed cache
+  heading refuses the page instead of storing no cache price. The images and fine-tuning tables are
+  passed over by their whole heading sets (`_OPENAI_OTHER_PRODUCT_TABLES`). Any other table under
+  that label refuses the page. Do not go back to choosing which tables to check by the headings
+  being checked (a `Model` column, or `Input` and `Output`): a table with two of them renamed then
+  passed as some other table, unread. Under another tier's label (`_OPENAI_OTHER_TIERS`: Batch,
+  Flex, Fast, Ultrafast) a model table is passed over. The same is true of the two captions in
+  `_OPENAI_OTHER_RATE_CAPTIONS` (the GPT-6.2 temporary Ultrafast sentence, and `GPT-6.2 list rates`,
+  seen 2026-11-26). Under any other label a model table refuses the page. A later model in one
+  category omits the category cell; `_openai_model_row` reads that row only when the table's first
+  column is `Category` and the row then starts with the model id. The xAI heading row names
+  its three columns twice, so the group row above it is required too (`_XAI_GROUPS`). Firecrawl's
+  model-based JSON extraction was tried on 2026-11-10 and withdrawn: it returned a price as a sentence, `null`
+  where the page stated a price, and one xAI model of eight. Do not bring it back to survive a
+  layout change; fix the reader and add the page's new shape to `tests/test_rates.py`. For these three vendors, a price cell
+  must start with a dollar amount that does not run on into a digit, a point, or a comma, so
+  `$5.0000001` and `$1,000` are refused, not shortened. It states one amount and no second one: a
+  cell with a second dollar sign is refused, never read as its first amount (`_price`). Below a
+  table's heading row nothing is skipped by its shape: a row needs one cell per column and exactly
+  one model name (`_one_claude_model`; one link for xAI), except an OpenAI category continuation,
+  which is one cell short and starts with the model id. A table line needs
+  both outer delimiters (`_require_width`, `_is_broken_table_line`). The two rows passed over are named by
+  their text (`_CLAUDE_SECTION_LABELS`, `_CLAUDE_LONG_PROMPT`). A new kind of row a vendor adds is
+  added there by name; do not go back to skipping by cell count, which reported a page as read while
+  a model kept its old rate. Rows above the heading row (the page's own group headings, xAI's excepted) are not
+  read, and a row made only of dashes is a delimiter. A run of table lines must open with a heading
+  row and then a delimiter row (`_rows_of`), so a table cut in two by a blank line refuses the page
+  instead of ending there. A model a page omits altogether keeps its rate;
+  `docs/known-limitations.md` ("Fetched rates") records why that is accepted.
+- **Gemini has a date-aware standard text rate reader** (`read_gemini_rates`). Discover model IDs
+  from their section links, select the standard paid token table, and resolve explicit modality,
+  short-prompt, and promotion-date qualifiers. Never take the first amount of a sentence. Specialized
+  media, embedding, robotics, and Decisions API sections are excluded by model id
+  (`_GEMINI_SPECIALIZED`, including `decision`). Hourly cache storage is excluded. A general-purpose
+  section whose text-token feature names changed still refuses the whole page; do not widen the
+  accepted input, output, or cache feature names to let that section through. The updater passes its
+  UTC check date; unsupported or ambiguous clauses refuse the page and preserve the vendor's stored
+  rates.
+- **The Rate column names the rate, not whether the row was priced** (`pricing.ModelCost.rate_source`).
+  A model whose rate has a blank cell for a component it used is unpriced and still says Listed or
+  Fetched. Only a model with no rate at all has none.
+- **The cost note dates the newest fetched rate, and does not say every rate is that recent**
+  (`pricing.cost_note`). A check that fails for one page, or a page that drops a model, leaves
+  older rates in use. The day is the one in the viewer's time zone, the zone the report is bucketed
+  in (`rate_updates.fetched_rate_table`).
 - **The Firecrawl key is a login-keychain item, written by `security` itself**
   (`rate_updates.store_key_interactively`, service `usagedash-firecrawl`, account from the user
   database). `-w` as the last argument makes `security` prompt, so the key is never an argument, in
@@ -608,14 +707,16 @@ ValidError` passing it, because a type name cannot be told from a value by its s
 - **The login timeline has logged-out intervals** (`db.observe_active_account` with `None`), so usage
   after a logout is unattributed and a re-login starts a new interval.
 - **Grok usage is never read from its log.** A record does not say whose it is. Do not bring back a
-  log parser, a freshness rule, or a bound taken from the login timeline. The log is read only for
-  the plan tier, and only the record the dashboard's own exchange wrote (`grok_cli`).
+  log parser, a freshness rule, or a bound taken from the login timeline. The plan is the `plan`
+  field of `grok usage --json` (`grok_cli._UsageReport`). A missing or unusable plan leaves the plan
+  unknown and does not fail the reading.
 - **A Grok billing answer without `creditUsagePercent` is 0% used, if it states a complete current
   period** (`grok.CreditsConfig`). The answer is proto3 JSON, which omits a number that is zero; seen
   live 2026-10-03 on an account two days into its week. The reading carries
   `grok.UNSTATED_USAGE_FACT`, so the card shows the 0% was not a stated value. Without a complete
   period it is a `ProviderSchemaError`. Do not make the field required again: the account with the
-  most room is the one that leaves it out.
+  most room is the one that leaves it out. The live read is `grok usage --json`, which states
+  `usedPercent`, including at zero. A plan window that leaves it out is a schema error, not zero.
 - **A Grok login that does not say when its credential was created is not read**
   (`grok.credential_key` raises `ProviderSchemaError`). Two undated credentials of one account have
   the same key, so a switch away and back during a read would pass as no change.
@@ -632,9 +733,13 @@ ValidError` passing it, because a type name cannot be told from a value by its s
   level (`static/format.js` `stepsInEffectFrom`).
 - **A source that reads identity and usage separately reads the login again afterwards**
   (`providers.base.ensure_same_login`). A login that changed in between is no data for that cycle.
-  The reads are compared whole. Direct Grok compares `grok.credential_key`. The Grok CLI source
-  compares `grok.login_identity`, because its own run refreshes the token. Two members of one Claude
-  organization are two logins.
+  The reads are compared whole. Direct Grok compares `grok.credential_key` of the xAI login and, when
+  a Cursor hub session was present, of that session too. The Grok CLI source compares
+  `grok.login_identity`, because its own run refreshes the token, and, when a hub session is
+  present, the account `grok whoami` names before and after the usage read. The CLI source also
+  requires the hub to be present, or absent, at both moments: a lookup that fails is not absence.
+  Two members of one
+  Claude organization are two logins.
 - **A window is rolled forward to empty only by a reset later than its reading**
   (`projection._reset_still_ahead_of`). A reset time earlier than the reading that reports it cleared
   none of the measured usage, so the window keeps its usage and has no known reset time. Pace follows
@@ -657,6 +762,11 @@ ValidError` passing it, because a type name cannot be told from a value by its s
   place and is read afresh, however long it is now. A position outside the file is put right at
   once (`needs_scan`). The whole prefix is not hashed: rollouts reach hundreds of megabytes, so a
   rewrite between scans that leaves those 4 KB alone is missed.
+  Gemini opts into full-prefix verification: its cursor also stores a SHA-256 digest of all
+  consumed bytes. On a changed file, it hashes that prefix in bounded chunks before resuming,
+  then verifies the complete consumed prefix after reading. Prefix-only rewrites replace prior
+  usage even if the 4 KB tail is unchanged. This adds reads proportional to transcript size;
+  unchanged files still skip scanning. Older Gemini cursors without the digest are reread once.
 - **One scan of a session file goes through one open file** (`scanners.base.OpenSessionFile`): the
   saved position, the lines, and the cursor. Do not open the path a second time. A rewrite in place
   is caught by reading those bytes again (`pread`) and fails as `SessionFileChangedError`. Whether
@@ -664,11 +774,11 @@ ValidError` passing it, because a type name cannot be told from a value by its s
 - **Two configured Codex homes share no scan state.** One position per file name shared across homes,
   with arbitration between their copies, was tried and produced a new ordering or timing defect in
   every review round. Do not bring it back; a home copied whole into another is counted in both, as
-  the README says.
+  `docs/usage.md` says.
 - **Session files are found with `scanners.base.session_files`, not `glob`/`rglob`**, which skip a
   directory they cannot list without saying so. An unlistable directory is a failed file.
-- **Grok's plan tier comes only from the log record its own billing exchange wrote** (`grok_cli`): the
-  log's length is marked before the exchange, and an earlier record can be another login's.
+- **Grok's plan comes from the usage answer's `plan` field** (`grok_cli.usage_windows_and_facts`).
+  The log is not read for it. A missing or unusable plan leaves the plan unknown.
 - **Refresh spacing is measured from when the last attempt returned** (`api.CollectionLoop`), not from
   the collector's last success, and a cycle counts as in progress from the moment it is handed to its
   worker thread. Shutdown waits for a cycle in flight, however often the waiter is cancelled
@@ -697,11 +807,20 @@ ValidError` passing it, because a type name cannot be told from a value by its s
   has counted none. A request's own usage is not a baseline and is read leniently.
 - **A Grok usage file must state its `turns`.** A changed file replaces what the session contributed,
   so a document without its history is refused instead of being read as a session with no usage.
+- **Grok session usage is read from both trees under the working home** (`scanners.grok._SESSION_TREES`).
+  `sessions/<project>/<session>/usage.json` is the CLI layout, two directories down.
+  `agent-host/sessions/<session>/usage.json` is the agent-host layout, one directory down, and it is
+  where sessions have been written since 2026-12-01. Scan both. On 2026-12-07 the two trees shared no
+  session id and no turn, so counting each file once did not double count. A `usage.json` anywhere
+  else under the home is not a session file. Standing Grok homes stay unscanned. Do not dedup across
+  the trees unless a copied session is observed: two files are two contributions, the same way a
+  Codex home copied whole is counted in both.
 - **API reads go through `Database.read()`** and never wait for a collection cycle's write lock.
 - **The 429 backoff is in memory.** After a restart, or in a manual `usagedash collect`, a backed-off
   source is asked once more. Persisting it was judged not worth a schema column.
-- **Only account-wide limits and Claude's model-scoped limits are `blocking`.** Codex code-review and
-  per-feature pools are shown but never mark the account out of quota.
+- **Only account-wide limits, Claude's model-scoped limits, and Antigravity's Gemini pool (`gemini-*`
+  buckets) are `blocking`.** Codex code-review and per-feature pools, and Antigravity's Claude and GPT
+  pool, are shown but never mark the account out of quota.
 - **Quota snapshots are a step function**: a row per change, `confirmed_at` advanced on an unchanged
   re-read. "Current" windows are those confirmed by the account's most recent reading. A step
   continues only while everything measured is unchanged (percentage, reset, blocking, window
@@ -725,6 +844,57 @@ ValidError` passing it, because a type name cannot be told from a value by its s
   (`db._CountedMessage.order`). A transcript copied into another home is read with that home's login
   timeline, which may not reach back to the line, and the copy must not take the usage away.
 - **Claude and Grok tokens are attributed by login timeline**; their session files do not name the account.
+  Gemini transcripts (`scanners/gemini.py`) match each response to the email logged in that home's
+  `.gemini/antigravity-cli/log/cli-*.log` (`applyAuthResult`), falling back to the standing home's
+  login timeline when no session log is present.
+- **Gemini quota is read only from standing logins, through Antigravity's `agy`** (`providers/gemini_cli.py`,
+  decided 2026-10-29). There is no default home and no direct mode (`config._gemini_sources`):
+  running agy in `~/.gemini` every poll would load the working home's plugins and refresh its session.
+  A read is one `agy -p /usage --output-format json` run, with no model call (agy 1.4.10). Its input is
+  closed so a signed-out home cannot wait for a pasted code (`JsonLineProcess.close_input`), and the
+  run is let exit (`wait_for_exit`) because agy writes its log on exit. The identity is the email of the
+  `applyAuthResult` record that run wrote to its own `--log-file`, emptied first. Only `gemini-*`
+  buckets block. A bucket without `remaining_fraction` is unreadable, never read as zero. Gemini
+  bundles start at `wiring.FIRST_STANDING_POSITION` (1): position 0 is the working login
+  (`projection._primary_account_ids`), and Gemini's is never read, so the Gemini chip is No data.
+  Its advice says the account in use is unknown, never that nobody is logged in
+  (`Provider.working_login_is_read`, passed to `projection.advise`). Each Gemini bundle carries a
+  `GeminiTranscriptScanner` for its standing home, and the first Gemini bundle also scans
+  `settings.working_home` unless that home is already a configured standing source, so conversations
+  in `~/.gemini/antigravity-cli/brain` are counted without
+  polling `agy` in the working home. That scan is the bundle's `independent_scanner`: it never uses
+  the standing login timeline and still runs when that timeline's recording is held back.
+  Before a read, the home, `Library`, `Library/Keychains`, `Library/Preferences`, and the keychain
+  must each still be private (`private.what_lets_another_account_access`), and the keychain
+  preferences file must be there, a regular file only this account can change, that names this
+  home's keychain and no other as default and search list (`home_keychain._preferences_select_only`).
+  No directory above the home may let another account replace it, and the keychain may have no
+  other hard link (`home_keychain._keychain_is_present`, for sign-in and lookups as well as reads),
+  because a home listed by hand was never prepared. A home reads as signed out in two cases only: it
+  has no keychain yet, or agy refuses to sign in and the keychain definitely holds no agy item
+  (`GeminiCliSource.read_quota`, `home_keychain.holds_item`). "No keychain yet" is decided only
+  after the ancestors, the home, `Library` and `Library/Keychains` pass, so a link in the way is an
+  error, not a signed-out home. A keychain that `security` cannot unlock is an error.
+- **A Gemini standing home has its own keychain** (`home_keychain`). agy stores its login through
+  `/usr/bin/security` under one fixed item (`svce=gemini`, `acct=antigravity`), and `security` finds
+  keychains through `$HOME`, so the child's `HOME` is the standing home and that home's
+  `Library/Keychains/usagedash.keychain-db` is its default and only user keychain. A sign-in with the
+  real `HOME` would overwrite the working login's item. The keychain has an empty password, never locks
+  itself, and is unlocked before every read and before it is configured again for a new sign-in
+  (macOS locks it on restart). Anything but a regular file at its path is refused before any
+  `security` call, which would follow a link. Never name it
+  `login.keychain-db`: macOS ties that name to the account password and refuses any other unlock.
+  Name every keychain to `security` by absolute path, so it acts on exactly the path that was
+  checked; a bare name is resolved by `security` itself, under `$HOME/Library/Keychains`. Once the
+  home holds its keychain, a level that is missing or not private (`Library/Preferences` included),
+  missing or unsafe keychain preferences, or a link at the keychain path, is a `ConfigError` (shown
+  as an error), not the signed-out `CredentialUnavailableError`: the keychain may hold a working
+  login. A home with no keychain file yet is signed out. Each refusal names its remedy: sign in
+  again for a missing level or one others can only read; remove the home first when another account
+  could have changed it, which `prepare_home` refuses (`home_keychain._remedy_for`).
+  `usagedash login gemini` runs plain `agy` (it has no login command), in the home as its working
+  directory, after `prepare_home_keychain`. agy's `cli.log` link is accepted like Claude's
+  `debug/latest` (`standing._VENDOR_LOG_LINKS`).
 - **Local only for now.** A GCP-hosted view would need this Mac to push readings; not built.
 
 ## Gotchas
@@ -805,7 +975,7 @@ ValidError` passing it, because a type name cannot be told from a value by its s
   parsed (`config._read_toml`). A file another account can write, or a symbolic link, is refused and
   left unchanged. A file others can only read is made owner-only on that read. `serve`, `collect`,
   `login`, and `agent install` check the config directory's ancestors first. Those commands, plus
-  `status` and `open`, also refuse a data directory another account can replace. `open` then requires
+  `status`, `rates`, and `open`, also refuse a data directory another account can replace. `open` then requires
   a 200 from `GET /healthz` (`cli._dashboard_is_listening`): nothing on the request, no redirect, no
   proxy, only the status is read. The exchange runs on a daemon thread waited for one deadline, so a
   listener stalled in connection setup, a header, or informational responses means nothing is
@@ -834,19 +1004,31 @@ ValidError` passing it, because a type name cannot be told from a value by its s
   under "Data sources"; fix the pydantic model in the matching provider module and add a test.
 - `SCHEMA_VERSION` is 3. A database stamped at version 1 gains `recorded_login_boundaries`, and one
   at version 2 gains `fetched_rates`, each in the same transaction as its version stamp
-  (`Database._migrate`). A build from before a migration refuses the newer database, so restart the
-  agent after updating (`usagedash agent install`). The next schema change adds another
+  (`Database._migrate`). The version is checked only when a command starts (`Database.initialize`),
+  so a running agent keeps serving a database a newer checkout has migrated, on the code it started
+  with; a checkout from before a migration refuses the newer database when it starts. Run
+  `usagedash agent install` after updating, and try an unmerged branch against a scratch
+  `USAGEDASH_DATA_DIR`, never the real one: back on `main`, the agent's next start would refuse the
+  database the branch migrated. The next schema change adds another
   migration instead of editing `_SCHEMA_STATEMENTS` for a database that is already stamped. A
   database created by a build from before the initial merge has an older table layout under version
   1; move it aside and let the dashboard create a new one.
 - A new payload field must be declared with the type the provider actually sends. The models are
   strict, so `float` accepts a JSON integer but `int` does not accept `300.0`, and a number sent as
   text needs `DecimalAmount`.
+- **The package version is `__version__`.** `pyproject.toml`, the Codex client info, `usagedash version`,
+  the first line of `usagedash doctor`, and the newest `CHANGELOG.md` heading name that same version.
+  A release is the git tag `v` plus that version, created after the change is on `main`. Upgrade steps
+  are `docs/upgrading.md`. `tests/test_version.py` locks the four strings together.
 - Do not build a path or a launchd label from `USER`, `LOGNAME`, or `HOME`. `agent.agent_paths` takes
   the account name, and the home when none is passed, from the user database (`agent.account_home`).
   A home that is not absolute is an `AgentError`.
 - A scanner must validate a record completely before it changes carried-over state
   (`scanners/codex._apply_line`); advancing running totals for a record that is then rejected loses usage.
+- The tests' model that the listed table lacks is `claude-fable-6-1`. When a release lists it, pick
+  another unlisted name in `tests/test_rates.py`: those tests need a model only a fetch has priced.
+- Browser tests are `npm run test:browser` (`tests/browser/demo.js`), with synthetic accounts. The
+  Check rates button's request logic is also tested in Node (`tests/js/rate-update.test.js`).
 - The page's loads go through `latestOnly` (`static/latest.js`), so an older request answered late can
   never replace what a newer request shows. Use it for any new load that can overlap itself.
 

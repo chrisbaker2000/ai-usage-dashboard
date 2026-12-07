@@ -5,13 +5,15 @@ from typing import Any
 import pytest
 
 from usagedash.api import _token_report_json
-from usagedash.pricing import COST_NOTE, _claude, _usd, price_model_rows
+from usagedash.models import Provider
+from usagedash.pricing import COST_NOTE, _claude, _usd, price_model_rows, rate_in_use
 
 MILLION = 1_000_000
 COUNT_FIELDS = ("input", "cache_read", "cache_write", "output", "reasoning", "requests", "total")
 STORED_MODELS = (
     ("claude", "claude-fable-5"),
     ("claude", "claude-fable-5-1"),
+    ("claude", "claude-fable-5-2"),
     ("claude", "claude-haiku-4-5-20251001"),
     ("claude", "claude-opus-4-7"),
     ("claude", "claude-opus-4-8"),
@@ -20,10 +22,29 @@ STORED_MODELS = (
     ("codex", "gpt-5.6-sol"),
     ("codex", "gpt-6-astra"),
     ("codex", "gpt-6-luna"),
+    ("codex", "gpt-6.2-astra"),
+    ("codex", "gpt-6.2-sol"),
     ("codex", "gpt-6-sol"),
     ("codex", "gpt-6.1-sol"),
     ("grok", "grok-4.6-build"),
     ("grok", "grok-4.7-build"),
+    ("gemini", "gemini-4-argon"),
+    ("gemini", "gemini-4-carbon"),
+    ("gemini", "gemini-4-carbon-medium"),
+    ("gemini", "gemini-4-hydrogen"),
+    ("gemini", "gemini-4-hydrogen-tiered-high"),
+    ("gemini", "claude-opus-5-5-low"),
+    ("gemini", "claude-opus-5.5"),
+    ("gemini", "gemini-3.8-flash"),
+    ("gemini", "gemini-3.7-flash"),
+    ("gemini", "gemini-3.6-flash"),
+    ("gemini", "gemini-3.5-flash"),
+    ("gemini", "gemini-3.5-flash-lite"),
+    ("gemini", "gemini-3.1-pro"),
+    ("gemini", "gemini-3.1-pro-preview"),
+    ("gemini", "gemini-2.5-pro"),
+    ("gemini", "gemini-2.5-flash"),
+    ("gemini", "gemini-2.5-flash-lite"),
 )
 
 
@@ -98,6 +119,21 @@ class TestRounding:
     def test_a_count_past_a_float_stays_an_exact_integer(self) -> None:
         assert priced("codex", "gpt-6-astra", input=10**18) == 10**19
 
+    @pytest.mark.parametrize(
+        ("model", "input_rate", "cache_read", "cache_write", "output_rate"),
+        [
+            ("gpt-6.2-astra", 8 * MILLION, 400_000, 10 * MILLION, 40 * MILLION),
+            ("gpt-6.2-sol", 2 * MILLION, 100_000, 2_500_000, 10 * MILLION),
+        ],
+    )
+    def test_the_gpt_6_2_models_are_listed_at_their_published_standard_rates(
+        self, model: str, input_rate: int, cache_read: int, cache_write: int, output_rate: int
+    ) -> None:
+        assert priced("codex", model, input=MILLION) == input_rate
+        assert priced("codex", model, cache_read=MILLION) == cache_read
+        assert priced("codex", model, cache_write=MILLION) == cache_write
+        assert priced("codex", model, output=MILLION) == output_rate
+
 
 class TestPublishedRates:
     def test_reasoning_tokens_are_not_priced_again(self) -> None:
@@ -109,6 +145,14 @@ class TestPublishedRates:
     def test_fable_cache_hits_use_the_published_multiplier(self) -> None:
         assert priced("claude", "claude-fable-5-1", cache_read=MILLION) == 250_000
         assert priced("claude", "claude-fable-5", cache_read=MILLION) == MILLION
+
+    @pytest.mark.parametrize("model", ["claude-fable-5-2", "claude-mythos-5-2"])
+    def test_the_5_2_models_are_listed_at_their_published_rates(self, model: str) -> None:
+        assert priced("claude", model, input=MILLION) == 8 * MILLION
+        assert priced("claude", model, output=MILLION) == 40 * MILLION
+        assert priced("claude", model, cache_read=MILLION) == 200_000
+        assert priced("claude", model, cache_write=MILLION) == 10 * MILLION
+        assert priced("claude", f"{model}-20261101", input=MILLION) == 8 * MILLION
 
     def test_a_claude_cache_write_uses_the_five_minute_rate(self) -> None:
         assert priced("claude", "claude-opus-4-7", input=MILLION) == 5 * MILLION
@@ -158,6 +202,114 @@ class TestPublishedRates:
 
     def test_grok_fast_is_not_priced_as_the_public_model(self) -> None:
         assert priced("grok", "grok-4.7-fast", input=MILLION) is None
+
+    def test_gemini_models_use_published_short_prompt_rates_and_leave_cache_writes_unpriced(self) -> None:
+        assert priced("gemini", "gemini-4-carbon", input=MILLION, cache_read=MILLION, output=MILLION) == 12_100_000
+        assert priced("gemini", "gemini-4-carbon", input=MILLION, cache_write=1) is None
+        assert priced("gemini", "gemini-4-argon", input=MILLION, cache_read=MILLION, output=MILLION) == 12_100_000
+        assert priced("gemini", "gemini-4-hydrogen", input=MILLION, cache_read=MILLION, output=MILLION) == 9_075_000
+        assert priced("gemini", "gemini-3.8-flash", input=MILLION, cache_read=MILLION, output=MILLION) == 4_575_000
+        assert priced("gemini", "gemini-3.7-flash", input=MILLION, cache_read=MILLION, output=MILLION) == 4_537_500
+        assert priced("gemini", "gemini-3.6-flash", input=MILLION, cache_read=MILLION, output=MILLION) == 4_537_500
+        assert priced("gemini", "gemini-3.1-pro", input=MILLION, cache_read=MILLION, output=MILLION) == 14_200_000
+        assert priced("gemini", "gemini-4-argon", input=MILLION, cache_write=1) is None
+
+    def test_an_antigravity_thinking_effort_uses_the_published_model_and_keeps_its_name(self) -> None:
+        effort = price_model_rows([row("gemini", 1, "gemini-4-carbon-medium", input=MILLION, output=MILLION)])[0]
+        listed = price_model_rows([row("gemini", 1, "gemini-4-carbon", input=MILLION, output=MILLION)])[0]
+
+        assert effort.models[0].model == "gemini-4-carbon-medium"
+        assert effort.priced_microdollars == listed.priced_microdollars == 12 * MILLION
+        assert priced("gemini", "gemini-4-carbon-high", input=MILLION) == priced(
+            "gemini", "gemini-4-carbon", input=MILLION
+        )
+        assert priced("gemini", "gemini-3.5-flash-lite", input=MILLION) == 300_000
+        assert priced("gemini", "gemini-3.5-flash-lite", input=MILLION) != priced(
+            "gemini", "gemini-3.5-flash", input=MILLION
+        )
+        assert priced("gemini", "gemini-9-nope-medium", input=MILLION) is None
+        assert priced("gemini", "unknown", input=MILLION) is None
+
+    def test_an_antigravity_decoration_uses_the_longest_published_prefix(self) -> None:
+        stored = "gemini-4-hydrogen-tiered-high"
+        decorated = price_model_rows([row("gemini", 1, stored, input=MILLION, output=MILLION)])[0]
+        published = price_model_rows([row("gemini", 1, "gemini-4-hydrogen", input=MILLION, output=MILLION)])[0]
+
+        assert decorated.models[0].model == stored
+        assert decorated.models[0].rate_source == "listed"
+        assert decorated.priced_microdollars == published.priced_microdollars == 9 * MILLION
+        assert priced("gemini", "gemini-4-hydrogen-orchestrator-low", input=MILLION) == priced(
+            "gemini", "gemini-4-hydrogen", input=MILLION
+        )
+        assert priced("gemini", "gemini-3.5-flash-lite-high", input=MILLION) == priced(
+            "gemini", "gemini-3.5-flash-lite", input=MILLION
+        )
+        assert priced("gemini", "gemini-3.5-flash-lite-high", input=MILLION) != priced(
+            "gemini", "gemini-3.5-flash", input=MILLION
+        )
+        preview_rate, _ = rate_in_use(Provider.GEMINI, "gemini-3.1-pro-preview")
+        pro_rate, _ = rate_in_use(Provider.GEMINI, "gemini-3.1-pro")
+        resolved, _ = rate_in_use(Provider.GEMINI, "gemini-3.1-pro-preview-high")
+        assert resolved is preview_rate
+        assert resolved is not pro_rate
+        assert priced("gemini", "claude-opus-5-5-tiered-low", input=MILLION) == priced(
+            "claude", "claude-opus-5-5", input=MILLION
+        )
+        assert priced("gemini", "claude-opus-5.5-tiered-high", input=MILLION) == priced(
+            "claude", "claude-opus-5-5", input=MILLION
+        )
+        assert priced("gemini", "claude-haiku-4-5-20251001", input=MILLION) == priced(
+            "claude", "claude-haiku-4-5", input=MILLION
+        )
+
+    def test_a_dated_claude_snapshot_with_one_effort_word_keeps_its_family_rate(self) -> None:
+        family, _ = rate_in_use(Provider.CLAUDE, "claude-haiku-4-5")
+
+        for effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            stored = f"claude-haiku-4-5-20251001-{effort}"
+            resolved, fetched = rate_in_use(Provider.GEMINI, stored)
+
+            assert resolved is family
+            assert fetched is False
+            assert priced("gemini", stored, input=MILLION) == priced("claude", "claude-haiku-4-5", input=MILLION)
+
+        dotted, _ = rate_in_use(Provider.GEMINI, "claude-haiku-4.5-20251001-low")
+        assert dotted is family
+        assert priced("claude", "claude-haiku-4-5-20251001-low", input=MILLION) is None
+        assert priced("gemini", "claude-haiku-4-5-20251001-fast", input=MILLION) is None
+        assert priced("gemini", "claude-haiku-4-5-20251001-low-high", input=MILLION) is None
+        assert priced("gemini", "claude-opus-5-5-tiered-20261001", input=MILLION) is None
+        assert priced("gemini", "claude-opus-5-6-20261001-low", input=MILLION) is None
+
+    def test_a_different_product_or_a_longer_model_number_is_not_priced_from_a_shorter_id(self) -> None:
+        for blocked in ("lite", "fast", "build", "preview"):
+            assert priced("gemini", f"gemini-4-hydrogen-{blocked}", input=MILLION) is None
+            assert priced("gemini", f"gemini-4-hydrogen-{blocked}-high", input=MILLION) is None
+        assert priced("gemini", "gemini-4-hydrogen-2", input=MILLION) is None
+        assert priced("gemini", "gemini-4-hydrogen-128k", input=MILLION) is None
+        assert priced("gemini", "gemini-4-hydrogen-tiered-2", input=MILLION) is None
+        assert priced("gemini", "claude-opus-5-6", input=MILLION) is None
+        assert priced("gemini", "gemini-4-hydrogen-", input=MILLION) is None
+        assert priced("gemini", "gemini-4-hydrogenx-high", input=MILLION) is None
+        assert priced("claude", "claude-opus-5-5-tiered-low", input=MILLION) is None
+        assert priced("codex", "gpt-6.2-astra-tiered", input=MILLION) is None
+        assert priced("codex", "gpt-6.2-astra-law", input=MILLION) is None
+        assert priced("grok", "grok-4.7-tiered", input=MILLION) is None
+        assert priced("grok", "grok-4.7-fast", input=MILLION) is None
+
+    def test_a_claude_model_antigravity_stored_uses_claude_s_rate(self) -> None:
+        for stored in ("claude-opus-5-5-low", "claude-opus-5.5", "claude-opus-5.5-low"):
+            recorded = price_model_rows([row("gemini", 1, stored, input=MILLION, output=MILLION)])[0]
+            published = price_model_rows([row("claude", 1, "claude-opus-5-5", input=MILLION, output=MILLION)])[0]
+
+            assert recorded.models[0].model == stored
+            assert recorded.priced_microdollars == published.priced_microdollars == 24 * MILLION
+
+        assert priced("codex", "claude-opus-5-5-low", input=MILLION) is None
+        assert priced("grok", "grok-4.7-fast", input=MILLION) is None
+        assert priced("gemini", "claude-", input=MILLION) is None
+        assert priced("gemini", "claude-low", input=MILLION) is None
+        assert priced("gemini", "claude-not-a-model", input=MILLION) is None
 
     @pytest.mark.parametrize(
         ("model", "component", "microdollars"),
@@ -299,12 +451,15 @@ class TestAccountCosts:
                 price_model_rows([refused])
 
     def test_the_note_names_the_day_and_the_limits_of_the_price(self) -> None:
-        assert "2026-10-08" in COST_NOTE
+        assert "2026-11-04" in COST_NOTE
         assert "short prompt" in COST_NOTE
         assert "5-minute" in COST_NOTE
         assert "nearest dollar" in COST_NOTE
         assert "not a subscription charge" in COST_NOTE
         assert "grok-4.7-build" in COST_NOTE
+        assert "gemini-4-hydrogen-tiered-high" in COST_NOTE
+        assert "gemini-4-carbon-medium" in COST_NOTE
+        assert "claude-opus-5-5-low" in COST_NOTE
 
 
 class TestCostJson:
@@ -335,7 +490,7 @@ class TestCostJson:
         assert unpriced_model["model"] == "not-a-model"
         astra = body["costs"]["accounts"][1]
         assert astra["priced_microdollars"] == str(10**19)
-        assert body["costs"]["priced_on"] == "2026-10-08"
+        assert body["costs"]["priced_on"] == "2026-11-04"
         assert body["costs"]["currency"] == "USD"
         assert body["costs"]["unit"] == "microdollar"
         assert body["costs"]["note"] == COST_NOTE

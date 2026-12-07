@@ -26,10 +26,30 @@ class Provider(StrEnum):
     CLAUDE = "claude"
     CODEX = "codex"
     GROK = "grok"
+    GEMINI = "gemini"
 
     @property
     def display_name(self) -> str:
-        return {"claude": "Claude", "codex": "Codex", "grok": "Grok"}[self.value]
+        return {"claude": "Claude", "codex": "Codex", "grok": "Grok", "gemini": "Gemini"}[self.value]
+
+    @property
+    def command_name(self) -> str:
+        """The command the vendor's installer puts on PATH. Gemini is read through Google's Antigravity CLI."""
+        return "agy" if self is Provider.GEMINI else self.value
+
+    @property
+    def working_login_is_read(self) -> bool:
+        """Whether the dashboard reads this provider's working login, so it can tell which account is in use.
+
+        Gemini is read only from standing logins: running agy in ``~/.gemini`` every poll would load the
+        working home's plugins and refresh its session.
+        """
+        return self is not Provider.GEMINI
+
+    @property
+    def tokens_are_counted(self) -> bool:
+        """Whether a scanner counts this provider's tokens, so a total of zero for it is a measurement."""
+        return True
 
 
 @dataclass(frozen=True, slots=True)

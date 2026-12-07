@@ -1701,6 +1701,194 @@ class TestGrokSourceReadsThroughItsReader:
         with pytest.raises(NoQuotaDataError, match=r"^the Synthetic login changed while it was being read; the next"):
             ensure_same_login(("user-a", 1), ("user-b", 1), "Synthetic")
 
+    def add_hub(
+        self,
+        home: Path,
+        now: datetime,
+        *,
+        expires_in: timedelta | None = timedelta(days=30),
+        created_ago: timedelta = timedelta(minutes=1),
+        token: object = "synthetic-cursor-token",
+        user_id: str | None = "cursor-session-user",
+    ) -> None:
+        document = json.loads((home / "auth.json").read_text())
+        entry: dict[str, object] = {
+            "key": token,
+            "refresh_token": "synthetic-cursor-refresh",
+            "create_time": (now - created_ago).isoformat(),
+        }
+        if user_id is not None:
+            entry["user_id"] = user_id
+        if expires_in is not None:
+            entry["expires_at"] = (now + expires_in).isoformat()
+        document["cursor::session"] = entry
+        (home / "auth.json").write_text(json.dumps(document))
+
+    def test_a_newer_cursor_hub_session_does_not_become_the_account(self, tmp_path: Path, now: datetime) -> None:
+        home = self.home(tmp_path, now)
+        self.add_hub(home, now)
+        reader = never_asked()
+
+        identity = GrokSource(home, reader).current_identity()
+
+        assert identity is not None
+        assert (identity.external_id, identity.email) == ("grok-user-a", PERSONA_EMAIL)
+
+    def test_a_cursor_hub_session_alone_is_nobody_signed_in(self, tmp_path: Path, now: datetime) -> None:
+        self.home(tmp_path, now)
+        document = json.loads((tmp_path / "auth.json").read_text())
+        document["cursor::session"] = document.pop("https://auth.example.test::client")
+        (tmp_path / "auth.json").write_text(json.dumps(document))
+        reader = never_asked()
+
+        assert GrokSource(tmp_path, reader).current_identity() is None
+        with pytest.raises(CredentialUnavailableError, match="not signed in"):
+            GrokSource(tmp_path, reader).read_quota(now)
+
+    def test_the_reader_is_asked_when_the_xai_token_has_expired_and_the_hub_token_is_valid(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        """The usage command does not refresh the xAI credential while the hub session's token is valid."""
+        home = self.home(tmp_path, now, expires_in=timedelta(hours=-1))
+        self.add_hub(home, now, expires_in=timedelta(days=30))
+        reader = self.reader(now)
+
+        assert GrokSource(home, reader).read_quota(now) is reader.result
+        assert reader.calls == 1
+
+    def test_the_reader_is_not_asked_when_the_hub_token_is_about_to_expire(self, tmp_path: Path, now: datetime) -> None:
+        """The xAI token is still valid. The CLI would refresh the hub session, which is the one it holds."""
+        home = self.home(tmp_path, now, expires_in=timedelta(hours=3))
+        self.add_hub(home, now, expires_in=grok.TOKEN_EXPIRY_MARGIN)
+        reader = self.reader(now)
+
+        with pytest.raises(CredentialExpiredError, match="Grok access token has expired"):
+            GrokSource(home, reader).read_quota(now)
+
+        assert reader.calls == 0
+
+    def test_an_anonymous_hub_about_to_expire_blocks_a_valid_xai_token(self, tmp_path: Path, now: datetime) -> None:
+        """A hub with no account id is still the credential the CLI would refresh."""
+        home = self.home(tmp_path, now, expires_in=timedelta(hours=3))
+        self.add_hub(home, now, expires_in=grok.TOKEN_EXPIRY_MARGIN, user_id=None)
+        reader = self.reader(now)
+        identity = GrokSource(home, reader).current_identity()
+
+        assert identity is not None
+        assert identity.external_id == "grok-user-a"
+        with pytest.raises(CredentialExpiredError, match="Grok access token has expired"):
+            GrokSource(home, reader).read_quota(now)
+
+        assert reader.calls == 0
+
+    def test_an_anonymous_hub_with_a_valid_token_is_read_after_the_xai_token_expired(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        home = self.home(tmp_path, now, expires_in=timedelta(hours=-1))
+        self.add_hub(home, now, expires_in=timedelta(days=30), user_id=None)
+        reader = self.reader(now)
+
+        assert GrokSource(home, reader).read_quota(now) is reader.result
+        assert reader.calls == 1
+
+    @pytest.mark.parametrize("spoil", ["missing", "unreadable"])
+    def test_a_hub_read_that_cannot_see_the_auth_file_does_not_start_the_cli(
+        self, tmp_path: Path, now: datetime, monkeypatch: pytest.MonkeyPatch, spoil: str
+    ) -> None:
+        """The xAI token is still valid. A hub this read cannot see must not be treated as absent."""
+        home = self.home(tmp_path, now, expires_in=timedelta(hours=3))
+        self.add_hub(home, now, expires_in=grok.TOKEN_EXPIRY_MARGIN)
+        reader = self.reader(now)
+        real = grok.read_json_object
+        reads = 0
+
+        def spoil_the_hub_read(path: Path) -> dict[str, object]:
+            nonlocal reads
+            reads += 1
+            if reads >= 2 and path.name == "auth.json":
+                path.unlink()
+                if spoil == "unreadable":
+                    path.mkdir()
+            return real(path)
+
+        monkeypatch.setattr(grok, "read_json_object", spoil_the_hub_read)
+        failure = "does not exist" if spoil == "missing" else "cannot read"
+
+        with pytest.raises(CredentialUnavailableError, match=failure) as raised:
+            GrokSource(home, reader).read_quota(now)
+
+        assert "not signed in" not in str(raised.value)
+        assert reader.calls == 0
+
+    def test_the_reader_is_not_asked_for_a_hub_session_with_no_usable_token(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        home = self.home(tmp_path, now, expires_in=timedelta(hours=3))
+        self.add_hub(home, now, token="synthetic cursor token")
+        reader = self.reader(now)
+
+        with pytest.raises(CredentialUnavailableError, match="no usable access token"):
+            GrokSource(home, reader).read_quota(now)
+
+        assert reader.calls == 0
+
+    def test_a_damaged_cursor_hub_session_does_not_hide_the_account_and_is_not_read(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        home = self.home(tmp_path, now)
+        document = json.loads((home / "auth.json").read_text())
+        document["cursor::session"] = "not an object"
+        (home / "auth.json").write_text(json.dumps(document))
+        reader = self.reader(now)
+        identity = GrokSource(home, reader).current_identity()
+
+        assert identity is not None
+        assert identity.external_id == "grok-user-a"
+        with pytest.raises(ProviderSchemaError, match="unexpected shape"):
+            GrokSource(home, reader).read_quota(now)
+
+        assert reader.calls == 0
+
+    def test_a_hub_session_refreshed_while_the_reader_reads_refuses_the_reading(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        home = self.home(tmp_path, now)
+        self.add_hub(home, now, created_ago=timedelta(days=1))
+
+        def refresh_the_hub() -> None:
+            document = json.loads((home / "auth.json").read_text())
+            document["cursor::session"]["create_time"] = now.isoformat()
+            document["cursor::session"]["key"] = "synthetic-cursor-token-2"
+            (home / "auth.json").write_text(json.dumps(document))
+
+        with pytest.raises(NoQuotaDataError, match=r"^the Grok login changed while it was being read"):
+            GrokSource(home, self.reader(now, refresh_the_hub)).read_quota(now)
+
+    def test_a_hub_session_that_appears_during_the_read_refuses_the_reading(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        home = self.home(tmp_path, now)
+
+        def appear() -> None:
+            self.add_hub(home, now)
+
+        with pytest.raises(NoQuotaDataError, match=r"^the Grok login changed while it was being read"):
+            GrokSource(home, self.reader(now, appear)).read_quota(now)
+
+    def test_a_hub_session_that_disappears_during_the_read_refuses_the_reading(
+        self, tmp_path: Path, now: datetime
+    ) -> None:
+        home = self.home(tmp_path, now)
+        self.add_hub(home, now)
+
+        def disappear() -> None:
+            document = json.loads((home / "auth.json").read_text())
+            del document["cursor::session"]
+            (home / "auth.json").write_text(json.dumps(document))
+
+        with pytest.raises(NoQuotaDataError, match=r"^the Grok login changed while it was being read"):
+            GrokSource(home, self.reader(now, disappear)).read_quota(now)
+
 
 class TestGrokSource:
     def test_not_signed_in_means_no_credential_and_no_identity(self, tmp_path: Path, now: datetime) -> None:

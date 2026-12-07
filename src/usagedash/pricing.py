@@ -1,14 +1,35 @@
 """Retail pay-as-you-go prices for the token report's model rows.
 
 Rates are the vendors' published standard prices for a short prompt, in microdollars per
-million tokens (one US dollar is 1,000,000 microdollars). They were read on 2026-10-08 from
-the Claude pricing page, the OpenAI standard pricing table, and the xAI text-API table.
+million tokens (one US dollar is 1,000,000 microdollars). Claude, OpenAI, and xAI rates
+were read on 2026-10-08. Gemini rates were added on 2026-11-04; Argon and 3.8 Flash promotions were checked against
+https://aistudio.google.com/docs/pricing on that date. Claude Fable 5.2 and Mythos 5.2 were added
+on 2026-11-10 from https://platform.claude.com/docs/en/about-claude/pricing.
+Gemini 4 Carbon was added on 2026-11-11 from https://aistudio.google.com/docs/pricing,
+using the promotional rates through 2026-11-30. Gemini 4 Hydrogen was added on 2026-11-16
+from that same page. GPT-6.2 Astra and GPT-6.2 Sol were added on 2026-11-26 from
+https://developers.openai.com/api/docs/pricing, at the standard short-context rates.
+
+Antigravity appends words to the model id it stores on the Gemini account
+(``gemini-4-hydrogen-tiered-high``, ``gemini-4-carbon-medium``, ``claude-opus-5-5-low``).
+A stored id with no rate of its own uses the longest published id, listed or fetched, that
+it starts with at a hyphen. An exact rate for the full stored id wins. A leftover segment
+of ``lite``, ``fast``, ``build``, or ``preview``, or a segment that contains a digit, stays
+unpriced, so a different product or a longer model number is not given the shorter rate.
+A Claude id Antigravity stored there, including one written with dots (``claude-opus-5.5``),
+uses Claude's published rate the same way. A dated snapshot is resolved first. An exact
+rate for that stored id wins, including a rate for the dated id when one effort word follows
+it; otherwise ``claude-haiku-4-5-20251001-low`` uses the family. A date after
+another word, such as ``claude-opus-5-5-tiered-20261001``, stays unpriced. The stored name
+stays as Antigravity wrote it.
+The prefix is not applied to a Codex, Grok, or Claude account row. Grok 4.7 Fast remains a
+different product.
 
 An hourly total does not say whether a request was long-context, batch, fast, priority, or
 served from a regional endpoint, so those prices are not used. Claude cache writes are one
 stored count, so they use the published 5-minute write price (1.25 times input). Cache hits
 use the published multiplier: 0.1 times input, 0.05 on Opus 5.5 and Sonnet 5.5, and 0.025 on
-Fable 5.1 and Mythos 5.1. Haiku 5.5's higher price above 100,000 prompt tokens is not used.
+Fable 5.2, Mythos 5.2, Fable 5.1, and Mythos 5.1. Haiku 5.5's higher price above 100,000 prompt tokens is not used.
 A blank cell in a vendor table is no price, not zero. A component that was used and has no
 price leaves the whole model out of the dollar total. Reasoning tokens are part of output
 and are not priced again.
@@ -18,7 +39,8 @@ and ``grok-4.6``. Grok 4.7 Fast is a different product and is not priced.
 
 A rate fetched from a vendor's pricing page (``rate_updates``) replaces the listed one for its
 model, and prices a model this module does not list. The listed table is what a model is
-priced from until a fetch has stated its rate.
+priced from until a fetch has stated its rate. Gemini refreshes read standard paid text-token
+rates, resolving promotional dates at the time of the check.
 """
 
 import re
@@ -29,18 +51,29 @@ from typing import Any
 
 from usagedash.models import Provider
 
-PRICED_ON = "2026-10-08"
-"""The day the published tables in this module were read."""
+PRICED_ON = "2026-11-04"
+"""The latest update to a whole vendor table here. Vendor observation dates, and models added to a table
+since, are in the module docstring and in ``COST_NOTE``."""
 
 CURRENCY = "USD"
 MICRODOLLAR = "microdollar"
 """The unit of every cost this module returns. One US dollar is 1,000,000 of them."""
 
 COST_NOTE = (
-    f"Published standard API rates as of {PRICED_ON}, for a short prompt. "
+    f"Published standard API rate snapshot updated {PRICED_ON}, for a short prompt. "
+    "Claude, OpenAI, and xAI rates were read 2026-10-08; Gemini rates were added 2026-11-04. "
+    "Claude Fable 5.2 and Mythos 5.2 were added 2026-11-10. "
+    "Gemini 4 Carbon was added 2026-11-11 at promotional rates through 2026-11-30. "
+    "Gemini 4 Hydrogen was added 2026-11-16. "
+    "GPT-6.2 Astra and Sol were added 2026-11-26. "
     "Long-context, batch, fast mode, priority, and regional surcharges are not included. "
     "Prompt-length tiers use the short-prompt rate. Claude cache writes use the 5-minute rate. "
     "grok-4.7-build and grok-4.6-build are priced as grok-4.7 and grok-4.6. "
+    "An Antigravity id on the Gemini account is priced as the longest published model id it "
+    "starts with. gemini-4-hydrogen-tiered-high and gemini-4-carbon-medium use those Gemini "
+    "models. claude-opus-5-5-low and claude-opus-5.5 use those Claude models. "
+    "A leftover lite, fast, build, or preview segment, or a segment that contains a digit, "
+    "stays unpriced. "
     "A model with no published rate for a component that was used is left out of the total. "
     "Each figure is rounded to the nearest dollar. "
     "This is not a subscription charge."
@@ -49,23 +82,36 @@ COST_NOTE = (
 
 
 def cost_note(fetched_on: str | None) -> str:
-    """Return the note shown with the costs. ``fetched_on`` is the day of the latest fetched rate, if any."""
+    """Return the note shown with the costs. ``fetched_on`` is the day the newest fetched rate was read, if any."""
     if fetched_on is None:
         return COST_NOTE
+    # Why not "when rates were last checked": a check stores a page whole or not at all, and a model a
+    # page stops listing keeps its rate, so one model's rate can be older than the newest one.
     return (
-        f"{COST_NOTE} A model marked fetched uses the rate its vendor's pricing page stated when "
-        f"rates were last checked, {fetched_on}, in place of the listed one."
+        f"{COST_NOTE} A model marked fetched is priced at the rate last read for it from its vendor's "
+        f"pricing page, in place of the listed one. The most recent of those rates was read {fetched_on}."
     )
 
 
-_MICRODOLLARS_PER_DOLLAR = 1_000_000
+MICRODOLLARS_PER_DOLLAR = 1_000_000
+RATE_SOURCE_FETCHED = "fetched"
+"""A model row priced at a rate read from its vendor's pricing page."""
+RATE_SOURCE_LISTED = "listed"
+"""A model row priced at a rate from this module's table."""
 _TOKENS_PER_MILLION = 1_000_000
 _HALF_MICRODOLLAR = _TOKENS_PER_MILLION // 2
-_COMPONENTS = ("input", "cache_read", "cache_write", "output")
+RATE_COMPONENTS = ("input", "cache_read", "cache_write", "output")
 _FIVE_MINUTE_WRITE = 5, 4
 _CLAUDE_SNAPSHOT = re.compile(r"^(?P<family>.+)-\d{8}$")
+# Why these words only: they are the one trailing effort word a dated snapshot used to carry.
+# A product word such as "fast", or a second effort word, is not that alias.
+_CLAUDE_SNAPSHOT_EFFORT = re.compile(r"^(?P<dated>.+-\d{8})-(?:minimal|low|medium|high|xhigh|max)$")
 # Why these two names: the CLI records them. They are the public models, not Grok 4.7 Fast.
 _GROK_ALIASES = {"grok-4.7-build": "grok-4.7", "grok-4.6-build": "grok-4.6"}
+# Why these words only: each is a different product when the full stored id has no rate.
+# A price-list id that already contains one, such as gemini-3.5-flash-lite, still uses its
+# own rate. grok-4.7-build is a separate alias, not a prefix match.
+_DIFFERENT_PRODUCTS = frozenset({"lite", "fast", "build", "preview"})
 
 
 def _usd(text: str) -> int:
@@ -81,7 +127,7 @@ def _usd(text: str) -> int:
         raise ValueError("a published price is not a non-negative amount") from None
     if not amount.is_finite() or amount < 0:
         raise ValueError("a published price is not a non-negative amount")
-    micro = amount * _MICRODOLLARS_PER_DOLLAR
+    micro = amount * MICRODOLLARS_PER_DOLLAR
     if micro != micro.to_integral_value():
         raise ValueError("a published price is finer than one microdollar")
     return int(micro)
@@ -135,10 +181,17 @@ def _grok(input_usd: str, cache_read: str, output_usd: str) -> Rates:
     return rates_from_usd(input_usd, cache_read, None, output_usd)
 
 
+def _gemini(input_usd: str, cache_read: str, output_usd: str) -> Rates:
+    """Build a Gemini Developer API standard rate. Cache storage is billed per hour, not per write token."""
+    return rates_from_usd(input_usd, cache_read, None, output_usd)
+
+
 # Cache-hit denominator: 10 is 0.1x input, 20 is 0.05x, 40 is 0.025x.
 _CLAUDE = {
     model: _claude(input_usd, output_usd, hit)
     for model, (input_usd, output_usd, hit) in {
+        "claude-fable-5-2": ("8", "40", 40),
+        "claude-mythos-5-2": ("8", "40", 40),
         "claude-fable-5-1": ("10", "50", 40),
         "claude-mythos-5-1": ("10", "50", 40),
         "claude-opus-5-5": ("4", "20", 20),
@@ -166,6 +219,8 @@ _CLAUDE = {
 _CODEX = {
     model: rates_from_usd(*prices)
     for model, prices in {
+        "gpt-6.2-astra": ("8.00", "0.40", "10.00", "40.00"),
+        "gpt-6.2-sol": ("2.00", "0.10", "2.50", "10.00"),
         "gpt-6-astra": ("10.00", "1.00", "12.50", "50.00"),
         "gpt-6.1-sol": ("2.00", "0.10", "2.50", "10.00"),
         "gpt-6-luna": ("0.10", "0.01", "0.125", "0.50"),
@@ -229,10 +284,30 @@ _GROK = {
     }.items()
 }
 
+_GEMINI = {
+    model: _gemini(*prices)
+    for model, prices in {
+        "gemini-4-argon": ("2.00", "0.10", "10.00"),
+        "gemini-4-carbon": ("2.00", "0.10", "10.00"),
+        "gemini-4-hydrogen": ("1.50", "0.075", "7.50"),
+        "gemini-3.8-flash": ("0.75", "0.075", "3.75"),
+        "gemini-3.7-flash": ("0.75", "0.0375", "3.75"),
+        "gemini-3.6-flash": ("0.75", "0.0375", "3.75"),
+        "gemini-3.5-flash": ("1.50", "0.15", "9.00"),
+        "gemini-3.5-flash-lite": ("0.30", "0.03", "2.50"),
+        "gemini-3.1-pro": ("2.00", "0.20", "12.00"),
+        "gemini-3.1-pro-preview": ("2.00", "0.20", "12.00"),
+        "gemini-2.5-pro": ("1.25", "0.125", "10.00"),
+        "gemini-2.5-flash": ("0.30", "0.03", "2.50"),
+        "gemini-2.5-flash-lite": ("0.10", "0.01", "0.40"),
+    }.items()
+}
+
 _RATES = {
     **{(Provider.CLAUDE, model): rates for model, rates in _CLAUDE.items()},
     **{(Provider.CODEX, model): rates for model, rates in _CODEX.items()},
     **{(Provider.GROK, model): rates for model, rates in _GROK.items()},
+    **{(Provider.GEMINI, model): rates for model, rates in _GEMINI.items()},
 }
 
 
@@ -240,6 +315,10 @@ RateTable = Mapping[tuple[Provider, str], Rates]
 """Rates by provider and price-list model id."""
 
 NO_FETCHED_RATES: RateTable = {}
+
+
+def _has_rate(provider: Provider, model: str, fetched: RateTable) -> bool:
+    return (provider, model) in fetched or (provider, model) in _RATES
 
 
 def _published_model(provider: Provider, model: str, fetched: RateTable) -> str:
@@ -257,12 +336,116 @@ def _published_model(provider: Provider, model: str, fetched: RateTable) -> str:
     return model
 
 
+def _ids_with_a_rate(provider: Provider, fetched: RateTable) -> set[str]:
+    ids = {model for owner, model in _RATES if owner is provider}
+    ids.update(model for owner, model in fetched if owner is provider)
+    return ids
+
+
+def _blocks_a_prefix_segment(segment: str) -> bool:
+    """Return whether a segment after a published id is a different product or a model number."""
+    # Why a digit blocks the prefix: claude-opus-5-6 starts with claude-opus-5, and that shorter
+    # model has a rate. A version segment is part of the model id, not an Antigravity decoration.
+    return not segment or segment in _DIFFERENT_PRODUCTS or any(character.isdigit() for character in segment)
+
+
+def _longest_priced_prefix(provider: Provider, model: str, fetched: RateTable) -> str | None:
+    """Return the longest price-list id that prices ``model``, or None when no prefix may.
+
+    An exact rate wins, including a fetched rate for the full stored id. Otherwise the stored
+    id must continue past that price-list id at a hyphen, and no leftover segment may name a
+    different product or contain a digit.
+    """
+    if _has_rate(provider, model, fetched):
+        return model
+    best: str | None = None
+    for candidate in _ids_with_a_rate(provider, fetched):
+        if best is not None and len(candidate) <= len(best):
+            continue
+        if model.startswith(candidate + "-"):
+            best = candidate
+    if best is None:
+        return None
+    leftover = model[len(best) + 1 :].split("-")
+    if any(_blocks_a_prefix_segment(segment) for segment in leftover):
+        return None
+    return best
+
+
+def _gemini_price_list_id(model: str, fetched: RateTable) -> str | None:
+    """Return the Gemini price-list id for a stored Gemini name, or None when it has no Gemini rate."""
+    return _longest_priced_prefix(Provider.GEMINI, model, fetched)
+
+
+def _claude_snapshot_rate_id(model: str, fetched: RateTable) -> str | None:
+    """Return a priced id for this name, preferring the name itself over its snapshot family."""
+    if _has_rate(Provider.CLAUDE, model, fetched):
+        return model
+    published = _published_model(Provider.CLAUDE, model, fetched)
+    if published != model and _has_rate(Provider.CLAUDE, published, fetched):
+        return published
+    return None
+
+
+def _claude_snapshot_id(model: str, fetched: RateTable) -> str | None:
+    """Return the price-list id for a dated Claude snapshot, or None when this name is not one.
+
+    The date is eight digits. One trailing effort word still names that snapshot. An exact
+    rate for the stored id wins, and an exact rate for the dated id wins over the family.
+    A date after another word is not this alias, so the prefix search can still reject it.
+    """
+    resolved = _claude_snapshot_rate_id(model, fetched)
+    if resolved is not None:
+        return resolved
+    effort = _CLAUDE_SNAPSHOT_EFFORT.fullmatch(model)
+    if effort is None:
+        return None
+    return _claude_snapshot_rate_id(effort.group("dated"), fetched)
+
+
+def _claude_price_list_id(model: str, fetched: RateTable) -> str | None:
+    """Return a Claude id for an Antigravity Claude selection, or None when the name is not one."""
+    if not model.startswith("claude-"):
+        return None
+    normalized = model.replace(".", "-")
+    # A stored id that ends on a hyphen has an empty segment, which is not a Claude model id.
+    if normalized.endswith("-"):
+        return None
+    # Why before the prefix: the date is digits, so the prefix guard would drop the snapshot.
+    snapshot = _claude_snapshot_id(normalized, fetched)
+    if snapshot is not None:
+        return snapshot
+    return _longest_priced_prefix(Provider.CLAUDE, normalized, fetched)
+
+
+def _priced_as(provider: Provider, model: str, fetched: RateTable) -> tuple[Provider, str]:
+    """Return the vendor and price-list id whose rate prices this stored model name.
+
+    Antigravity records every model it ran under the Gemini account. A dated Claude snapshot,
+    including one trailing effort word, is resolved first. Otherwise the longest published
+    Gemini or Claude id that the stored name starts with prices that row. Any other vendor's
+    row stays on that vendor's own list.
+    """
+    if provider is Provider.GEMINI:
+        gemini_id = _gemini_price_list_id(model, fetched)
+        if gemini_id is not None:
+            return Provider.GEMINI, gemini_id
+        claude_id = _claude_price_list_id(model, fetched)
+        if claude_id is not None:
+            return Provider.CLAUDE, claude_id
+    return provider, _published_model(provider, model, fetched)
+
+
 def rate_in_use(provider: Provider, model: str, fetched: RateTable = NO_FETCHED_RATES) -> tuple[Rates | None, bool]:
     """Return the rate a stored model name is priced at, and whether that rate was fetched.
 
     A fetched rate replaces the listed one for its model. A model with neither has no rate.
+    An Antigravity id on the Gemini account uses the longest published Gemini or Claude id it
+    starts with. A dated Claude snapshot, including one trailing effort word, is resolved
+    first, and an exact rate for that stored id wins over the snapshot family. The stored
+    name is unchanged.
     """
-    key = (provider, _published_model(provider, model, fetched))
+    key = _priced_as(provider, model, fetched)
     if key in fetched:
         return fetched[key], True
     return _RATES.get(key), False
@@ -278,7 +461,7 @@ def _whole(value: object, what: str) -> int:
 def _component_counts(totals: object) -> tuple[dict[str, int], int]:
     if not isinstance(totals, Mapping):
         raise ValueError("a token count is not a whole number")
-    counts = {name: _whole(totals[name], "token count") for name in _COMPONENTS}
+    counts = {name: _whole(totals[name], "token count") for name in RATE_COMPONENTS}
     total = _whole(totals["total"], "token count")
     if total != sum(counts.values()):
         raise ValueError("a token total does not match its components")
@@ -292,7 +475,7 @@ def _microdollars(rates: Rates, counts: Mapping[str, int]) -> int | None:
     microdollar, and the account total is the sum of these row costs.
     """
     numerator = 0
-    for name in _COMPONENTS:
+    for name in RATE_COMPONENTS:
         count = counts[name]
         if count == 0:
             continue
@@ -307,13 +490,19 @@ def _microdollars(rates: Rates, counts: Mapping[str, int]) -> int | None:
 class ModelCost:
     """One model row. ``microdollars`` is None when the row is left out of the dollar total.
 
-    ``fetched`` says the row's rate came from a vendor's pricing page and not from the listed table.
+    ``rate_source`` is ``RATE_SOURCE_FETCHED`` or ``RATE_SOURCE_LISTED``, and None for a model with no
+    rate at all. A model that has a rate can still be unpriced: a component it used has a blank cell.
     """
 
     model: str
     microdollars: int | None
     unpriced_tokens: int
-    fetched: bool = False
+    rate_source: str | None = None
+
+    @property
+    def fetched(self) -> bool:
+        """Whether the row's rate came from a vendor's pricing page and not from the listed table."""
+        return self.rate_source == RATE_SOURCE_FETCHED
 
 
 @dataclass(frozen=True, slots=True)
@@ -349,8 +538,7 @@ def price_model_rows(
 
     Raises:
         ValueError: if a provider, model, account id, or token count is not the shape the
-            token report stores. A provider name that is not one of the three is not an
-            error: that row is unpriced.
+            token report stores. An unknown provider name is not an error: that row is unpriced.
         KeyError: if a row has no provider, account id, model, or totals.
     """
     drafts: dict[tuple[str, int], _AccountDraft] = {}
@@ -372,7 +560,7 @@ def price_model_rows(
             model=model,
             microdollars=microdollars,
             unpriced_tokens=0 if microdollars is not None else total,
-            fetched=was_fetched,
+            rate_source=None if rates is None else RATE_SOURCE_FETCHED if was_fetched else RATE_SOURCE_LISTED,
         )
         key = (provider_name, account_id)
         draft = drafts.get(key)

@@ -36,6 +36,7 @@ _NO_ACCESS_CONTROL_LISTS_HERE = frozenset({errno.ENOTSUP, errno.EOPNOTSUPP})
 _NO_ACCESS_CONTROL_LIST = _NO_ACCESS_CONTROL_LISTS_HERE | {errno.ENOENT}
 WRITABLE_BY_GROUP_OR_OTHERS = 0o022
 OPEN_TO_GROUP_OR_OTHERS = 0o077
+ANY_GROUP_OR_OTHER_PERMISSION = 0o077
 ADMINISTRATORS_GROUP = "admin"
 
 
@@ -110,6 +111,24 @@ def _make_owner_only(directory: Path) -> None:
         os.close(descriptor)
 
 
+def entry_exists(path: Path) -> bool:
+    """Report whether anything is at ``path``, a dangling link included, without following a link.
+
+    ``Path.exists`` follows a link and reports some failures to look, such as a link loop or a file in
+    the way, as absence; neither is safe for a file this package is about to replace or rely on.
+
+    Raises:
+        ConfigError: if the entry cannot be examined; that is not proof it is absent.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as error:
+        raise ConfigError(f"cannot examine {path}: {type(error).__name__}") from error
+    return True
+
+
 def restrict_to_owner(descriptor: int, mode: int) -> None:
     """Make an open file or directory accessible to its owner only.
 
@@ -180,6 +199,51 @@ def ensure_only_owner_can_change(
             f"cannot use {directory}: {problem}, so another account could replace what is in it; "
             "make it writable by you alone and run the command again"
         )
+
+
+def what_lets_another_account_access(path: Path) -> str | None:
+    """Say why an account other than this one could read or change ``path``, or None when none can.
+
+    The read-side check for an entry this package keeps owner-only and then relies on staying that way,
+    such as a standing home's keychain. It is checked as it is and never changed. The entry is not
+    followed when it is a symbolic link and not opened: a link is refused, and so is an entry owned by
+    another account, any group or other permission bit, and an access-control entry that allows anyone
+    but the owner anything (``access_entries_let_others_in``).
+
+    Raises:
+        OSError: if the entry or its access-control list cannot be examined; that is not proof it is private.
+    """
+    status = os.lstat(path)
+    if stat.S_ISLNK(status.st_mode):
+        return "it is a symbolic link"
+    if status.st_uid != os.geteuid():
+        return "it belongs to another account"
+    if status.st_mode & ANY_GROUP_OR_OTHER_PERMISSION:
+        return "its group or other accounts have permissions on it"
+    if access_entries_let_others_in(_access_control_text_of(path), status.st_uid):
+        return "its access-control list allows another account"
+    return None
+
+
+def access_entries_let_others_in(listed: str, owner: int) -> bool:
+    """Report whether an access-control list, as ``acl_to_text`` writes it, allows anyone but ``owner`` anything.
+
+    Entries that deny are harmless. An entry that cannot be read as ``tag:uuid:name:id:kind[,flags]:rights``,
+    or of a kind other than allow or deny, is taken to allow: what it means cannot be told.
+    """
+    for line in listed.splitlines():
+        if not line.strip() or line.startswith("!#"):
+            continue
+        fields = line.split(":")
+        if len(fields) != 6:
+            return True
+        tag, _uuid, _name, qualifier_id, kind, _rights = fields
+        if kind.split(",")[0] == "deny":
+            continue
+        if tag == "user" and qualifier_id == str(owner):
+            continue
+        return True
+    return False
 
 
 def what_lets_another_account_change(

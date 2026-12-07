@@ -611,12 +611,36 @@ def _preferred_plan(stored: str | None, incoming: str | None) -> str | None:
     return incoming
 
 
+def _rekey_grok_account_known_by_email(conn: sqlite3.Connection, identity: AccountIdentity) -> sqlite3.Row | None:
+    """Point the one Grok account with this email at ``identity.external_id``, and return that row.
+
+    ``grok whoami`` names the signed-in account by a Cursor user id. An account first seen through
+    the xAI login is stored under that login's user id. The email is what shows they are the same
+    account, so the history stays on the row already stored. Two Grok accounts with the same email
+    are left as they are: there is no one row to keep. Any other provider is left as it is too.
+    """
+    if identity.provider is not Provider.GROK or identity.email is None:
+        return None
+    rows = conn.execute(
+        "SELECT id, label_is_custom, plan FROM accounts "
+        "WHERE provider = ? AND email IS NOT NULL AND lower(email) = lower(?)",
+        (identity.provider.value, identity.email),
+    ).fetchall()
+    if len(rows) != 1:
+        return None
+    row: sqlite3.Row = rows[0]
+    conn.execute("UPDATE accounts SET external_id = ? WHERE id = ?", (identity.external_id, row["id"]))
+    return row
+
+
 def upsert_account(conn: sqlite3.Connection, identity: AccountIdentity, now: datetime) -> int:
     """Insert the account or refresh its identity fields, preserving a label the user set. Returns its id."""
     existing = conn.execute(
         "SELECT id, label_is_custom, plan FROM accounts WHERE provider = ? AND external_id = ?",
         (identity.provider.value, identity.external_id),
     ).fetchone()
+    if existing is None:
+        existing = _rekey_grok_account_known_by_email(conn, identity)
     if existing is None:
         inserted = conn.execute(
             "INSERT INTO accounts (provider, external_id, label, email, plan, color_slot, first_seen_at) "
@@ -1611,6 +1635,7 @@ __all__ = [
     "UNATTRIBUTED_ACCOUNT_ID",
     "AccountRow",
     "Database",
+    "FetchedRateRow",
     "FileCursor",
     "MessageUsage",
     "SeenMessage",

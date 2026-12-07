@@ -1,10 +1,11 @@
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
 
 from tests.factories import FIVE_HOURS, WEEK
 from usagedash.db import AccountRow, SnapshotRow, SourceStateRow
-from usagedash.models import Provider
+from usagedash.models import Fact, Provider
 from usagedash.projection import (
     AccountView,
     Advice,
@@ -541,7 +542,9 @@ class TestAdvice:
         states = [source_state(active)]
         states += [source_state(account_id, position=position) for position, account_id in enumerate(standing, 1)]
         views = views_for(rows, latest, states, now)
-        return advise([views[row.id] for row in rows], THRESHOLDS, now=now)
+        return advise(
+            [views[row.id] for row in rows if row.id in views], THRESHOLDS, now=now, working_login_is_read=True
+        )
 
     def test_stay_while_the_active_account_is_below_the_critical_threshold(self, now: datetime) -> None:
         advice = self.advice_for([snapshot(1, now, 89.9), snapshot(2, now, 0)], 1, now)
@@ -763,7 +766,7 @@ class TestProviderGrouping:
         accounts = [account(1), account(2), account(3, Provider.CODEX)]
         views = build_provider_views(
             accounts,
-            [snapshot(2, now, 5)],
+            [snapshot(1, now, 40), snapshot(2, now, 5)],
             [],
             [source_state(2), source_state(3, Provider.CODEX)],
             now=now,
@@ -772,10 +775,30 @@ class TestProviderGrouping:
         )
 
         by_provider = {view.provider: view for view in views}
-        assert list(by_provider) == [Provider.CLAUDE, Provider.CODEX, Provider.GROK]
+        assert list(by_provider) == [Provider.CLAUDE, Provider.CODEX, Provider.GROK, Provider.GEMINI]
         assert [view.account.id for view in by_provider[Provider.CLAUDE].accounts] == [2, 1]
         assert by_provider[Provider.GROK].accounts == ()
         assert by_provider[Provider.GROK].advice.action is AdviceAction.UNKNOWN
+
+    def test_a_gemini_standing_account_alone_is_not_the_one_in_use_and_gets_no_advice(self, now: datetime) -> None:
+        """Gemini's working login is never read, so its standing logins start at position 1 (wiring)."""
+        gemini = account(5, Provider.GEMINI)
+        views = build_provider_views(
+            [gemini],
+            [snapshot(5, now, 40)],
+            [],
+            [source_state(5, Provider.GEMINI, position=1)],
+            now=now,
+            thresholds=THRESHOLDS,
+            poll_interval_seconds=POLL_SECONDS,
+        )
+
+        (view,) = [view for view in views if view.provider is Provider.GEMINI]
+        assert [(card.account.id, card.is_active) for card in view.accounts] == [(5, False)]
+        assert (view.advice.action, view.advice.summary) == (
+            AdviceAction.UNKNOWN,
+            "The working login is not read, so which account is in use is unknown.",
+        )
 
     def test_the_first_configured_source_decides_which_account_is_active(self, now: datetime) -> None:
         states = [source_state(2, position=1), source_state(1, position=0)]
@@ -821,15 +844,34 @@ class TestProviderGrouping:
 
     def test_a_logged_out_primary_source_leaves_no_account_active(self, now: datetime) -> None:
         states = [source_state(None, position=0), source_state(2, position=1)]
-        views = views_for([account(1), account(2)], [], states, now)
+        views = views_for([account(1), account(2)], [snapshot(1, now, 10)], states, now)
         assert (views[1].is_active, views[2].is_active) == (False, False)
         assert views[2].is_live
+
+    def test_a_login_that_was_never_measured_is_omitted_once_no_source_has_it(self, now: datetime) -> None:
+        """The Cursor hub session was stored as a Grok account with no windows and no facts."""
+        measured = account(1)
+        never_measured = account(2)
+        still_signed_in = account(3)
+        stated_without_a_window = replace(account(4), facts=(Fact("Billing", "No billing data available"),))
+        views = build_provider_views(
+            [measured, never_measured, still_signed_in, stated_without_a_window],
+            [snapshot(1, now, 10)],
+            [],
+            [source_state(3)],
+            now=now,
+            thresholds=THRESHOLDS,
+            poll_interval_seconds=POLL_SECONDS,
+        )
+
+        claude = next(view for view in views if view.provider is Provider.CLAUDE)
+        assert [card.account.id for card in claude.accounts] == [3, 1, 4]
 
     def test_a_standing_source_is_not_active_when_the_working_source_has_no_stored_state(self, now: datetime) -> None:
         """The lowest position present was position 1, so that standing account was treated as in use."""
         states = [source_state(1, position=1)]
         views = views_for([account(1)], [snapshot(1, now, 10)], states, now)
-        advice = advise([views[1]], THRESHOLDS, now=now)
+        advice = advise([views[1]], THRESHOLDS, now=now, working_login_is_read=True)
 
         assert (views[1].is_active, views[1].is_live) == (False, True)
         assert (advice.action, advice.summary) == (

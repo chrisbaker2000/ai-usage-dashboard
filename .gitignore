@@ -38,3 +38,4 @@ playwright-report/
 # Local notes. These can name a machine, an account, or a path.
 HANDOFF.md
 .worktrees/
+tmp/

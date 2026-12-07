@@ -283,6 +283,7 @@ const NO_RATE_TEXT = 'none';
  * Writes one rate, sent as microdollars per million tokens in decimal text, as exact dollars.
  * @param {string | null} rate - Null is the vendor's blank cell.
  * @returns {string} For example `$8`, `$0.125`, or `none`.
+ * @throws {TypeError} When the rate is neither null nor decimal text.
  */
 export function formatRate(rate) {
   if (rate === null) return NO_RATE_TEXT;
