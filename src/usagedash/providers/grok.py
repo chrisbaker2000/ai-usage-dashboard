@@ -1,19 +1,25 @@
 """Grok Build source.
 
-Who is signed in comes from the home's auth file. Usage comes from a reader handed to this source, which
-asks the Grok CLI for the signed-in account's billing, so every reading is the provider's own answer for
-the credential in the home.
+Who is signed in comes from the home's auth file, except when that file holds a Cursor hub session.
+Usage comes from a reader handed to this source, which asks the Grok CLI for the signed-in account's
+plan window, so every reading is the provider's own answer for the credential in the home.
 
-The CLI also writes the billing it fetches to its log after every turn, and reading that would cost
-nothing. It is not used. A log record does not say whose it is, and attributing one to a login by when
-it was written cannot be made exact: a token refresh and a new sign-in both write a new credential, a
-switch to another account and back leaves no trace between two looks, and a request begun under one
-login can be logged after the next one starts.
+The unified CLI stores a Cursor hub session in that file, newer than the xAI login it was minted
+from. That session's user id is not an account. While the session is what authenticates ``grok usage``,
+the account is whoever ``grok whoami`` names, which can be a different person from the xAI login left
+in the file (grok 2.0.7, 2026-12-02). With no hub session, the xAI login is who a successful read is
+stored under.
+
+The CLI also writes billing to its log, and reading that would cost nothing. It is not used. A log
+record does not say whose it is, and attributing one to a login by when it was written cannot be made
+exact: a token refresh and a new sign-in both write a new credential, a switch to another account and
+back leaves no trace between two looks, and a request begun under one login can be logged after the
+next one starts.
 """
 
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Self
+from typing import Annotated, Any, Protocol, Self, runtime_checkable
 
 from pydantic import BeforeValidator, Field, TypeAdapter, ValidationError, model_validator
 
@@ -35,6 +41,12 @@ AUTH_FILE_NAME = "auth.json"
 ACCESS_TOKEN_FIELD = "key"  # noqa: S105 - the name of the auth file's token field, not a token
 ENTRY_NAME_SEPARATOR = "::"
 """What a login's name in the auth file holds, between its issuer and its id (grok 1.0.46)."""
+CURSOR_HUB_ISSUER = "cursor"
+"""The issuer of the hub session the unified CLI stores beside the xAI login (grok 2.0, ``cursor::session``).
+
+That session is how the CLI reaches the plan limit. It is not a second account, and its creation time
+is later than the xAI login it was minted from.
+"""
 TOKEN_EXPIRY_MARGIN = timedelta(minutes=5)
 _ACCESS_TOKEN = TypeAdapter(AccessToken)
 _NEVER_CREATED = datetime.min.replace(tzinfo=UTC)
@@ -207,14 +219,34 @@ def _amount(amount: _Amount | None) -> float:
     return amount.val if amount is not None and amount.val is not None else 0.0
 
 
+class _NotAsked:
+    """The reader was not asked who the CLI is signed in as."""
+
+
+_NOT_ASKED = _NotAsked()
+
+
+@runtime_checkable
+class CliNamedAccount(Protocol):
+    """A reader that can ask the Grok CLI which account it is signed in to."""
+
+    def identity_named_by_the_cli(self) -> AccountIdentity | None:
+        """Return that account, or None when the CLI is not signed in."""
+        ...
+
+
 class GrokSource:
     """The working Grok login: a home directory whose ``auth.json`` says who is signed in.
 
-    ``reader`` reads the usage. It runs the Grok CLI in this home, and is asked only while the login's
-    access token is comfortably unexpired (see ``_token_is_valid``), so that the CLI it starts has
-    nothing to refresh. Once the token has expired there is no reading until Grok is next used, which
-    is also when its usage next changes. It is not asked either for a credential that cannot be told
-    from another of the same account (see ``credential_key``).
+    ``reader`` reads the usage. It runs the Grok CLI in this home, and is asked only while the
+    credential that CLI would refresh is comfortably unexpired (see ``_token_is_valid``), so the run
+    has nothing to refresh. When the file holds a Cursor hub session, that session's token is the one
+    the unified CLI refreshes, and the xAI access token may already have expired: ``grok usage`` does
+    not refresh it while the hub token is valid (grok 2.0.6, 2026-12-02). With no hub session, the xAI
+    token is the one that must still be valid, because that is the credential an older CLI refreshes.
+    Once the token the CLI would refresh has expired there is no reading until Grok is next used. The
+    reader is not asked either for a credential that cannot be told from another of the same account
+    (see ``credential_key``).
     """
 
     def __init__(self, home: Path, reader: QuotaSource):
@@ -230,26 +262,62 @@ class GrokSource:
         return Provider.GROK
 
     def current_identity(self) -> AccountIdentity | None:
+        named = self._account_the_reader_names()
+        if not isinstance(named, _NotAsked):
+            return named
         entry = current_auth_entry(self._home)
         return None if entry is None else identity_from_auth_entry(entry, plan=None)
 
+    def _account_the_reader_names(self) -> AccountIdentity | _NotAsked | None:
+        """Ask the CLI who is signed in when its hub session is the credential it would use.
+
+        A reader that cannot ask is left to the xAI login, and so is a file that has no hub session.
+        A hub this call cannot read, and a hub token the CLI would refresh, name nobody. The xAI
+        member can be a different person, and starting the CLI would rotate a token an open session holds.
+        """
+        reader = self._reader
+        if not isinstance(reader, CliNamedAccount):
+            return _NOT_ASKED
+        try:
+            hub = cursor_hub_session(self._home)
+        except (CredentialUnavailableError, ProviderSchemaError):
+            return None
+        if hub is None:
+            return _NOT_ASKED
+        try:
+            self._refuse_a_run_that_would_refresh(hub, datetime.now(UTC))
+        except (CredentialExpiredError, CredentialUnavailableError):
+            return None
+        return reader.identity_named_by_the_cli()
+
     def read_quota(self, now: datetime) -> QuotaReading:
         auth = self._signed_in_login()
-        if not auth.has_access_token:
-            # Why the reader is not asked: the CLI it starts would get a token with the refresh token,
-            # which rotates, and that would change the credential an open Grok session holds.
+        hub = cursor_hub_session(self._home)
+        self._refuse_a_run_that_would_refresh(hub if hub is not None else auth, now)
+        credential = credential_key(auth)
+        hub_key = credential_key(hub) if hub is not None else None
+        reading = self._reader.read_quota(now)
+        # Why the login is read again: the reader was asked because this credential's token was valid,
+        # and it answers for whoever is signed in when it runs. A reading is returned only when the
+        # same xAI credential is in place afterwards, and the hub session is the same one that was
+        # there before, including one that appeared or disappeared during the read.
+        ensure_same_login(credential, credential_key(self._signed_in_login()), "Grok")
+        later = cursor_hub_session(self._home)
+        ensure_same_login(hub_key, None if later is None else credential_key(later), "Grok")
+        return reading
+
+    def _refuse_a_run_that_would_refresh(self, held: AuthEntry, now: datetime) -> None:
+        """Refuse to start the CLI when ``held`` is the credential that run would refresh.
+
+        Why the reader is not asked: the CLI would get a token with the refresh token, which rotates,
+        and that would change the credential an open Grok session holds.
+        """
+        if not held.has_access_token:
             raise CredentialUnavailableError(
                 "Grok login has no usable access token; signing in to Grok again replaces it"
             )
-        if not _token_is_valid(auth, now):
+        if not _token_is_valid(held, now):
             raise CredentialExpiredError("Grok access token has expired; the Grok CLI refreshes it on its next run")
-        credential = credential_key(auth)
-        reading = self._reader.read_quota(now)
-        # Why the login is read again: the reader was asked because this credential's token was valid,
-        # and it answers for whoever is signed in when it runs. A reading is returned only if the same
-        # credential was in place before and after it.
-        ensure_same_login(credential, credential_key(self._signed_in_login()), "Grok")
-        return reading
 
     def _signed_in_login(self) -> AuthEntry:
         """Return the login in the home's auth file as it is at this moment.
@@ -301,6 +369,59 @@ def _token_is_valid(auth: AuthEntry, now: datetime) -> bool:
     return auth.expires_at is not None and auth.expires_at - now > TOKEN_EXPIRY_MARGIN
 
 
+def _is_cursor_hub_name(name: object) -> bool:
+    """Report whether ``name`` is a Cursor hub session (``cursor::…``), which is not a Grok login."""
+    if not isinstance(name, str):
+        return False
+    issuer, separator, _rest = name.partition(ENTRY_NAME_SEPARATOR)
+    return separator == ENTRY_NAME_SEPARATOR and issuer == CURSOR_HUB_ISSUER
+
+
+def _auth_document(home: Path) -> dict[str, Any] | None:
+    """Return the auth file's object, or None when the file is not there."""
+    try:
+        return read_json_object(home / AUTH_FILE_NAME)
+    except CredentialUnavailableError:
+        return None
+
+
+def _validated_auth_entry(value: object) -> AuthEntry:
+    """Read one auth-file member as a credential, discarding its token.
+
+    Raises:
+        ProviderSchemaError: if it is not an object this package can read. The validation error is
+            not chained: it holds the member it was given.
+    """
+    try:
+        return AuthEntry.model_validate(value)
+    except ValidationError:
+        raise ProviderSchemaError("Grok auth file has an unexpected shape") from None
+
+
+def _one_newest(entries: list[AuthEntry], *, anonymous_means_signed_out: bool) -> AuthEntry | None:
+    """Return the newest of ``entries``.
+
+    A login with no creation time cannot be ordered against another. When there is more than one and
+    any of them omits it, neither can be called the one in force. Two with the same creation time are
+    refused too: member order would otherwise decide. One undated entry is still returned.
+
+    Raises:
+        ProviderSchemaError: if the entries cannot be ordered to one newest.
+    """
+    if not entries:
+        return None
+    if len(entries) > 1 and any(entry.create_time is None for entry in entries):
+        raise ProviderSchemaError("Grok login does not say when its credential was created")
+    newest_at = max(_created_at(entry) for entry in entries)
+    tied = [entry for entry in entries if _created_at(entry) == newest_at]
+    if len(tied) != 1:
+        raise ProviderSchemaError("Grok auth file does not identify one newest login")
+    newest = tied[0]
+    if anonymous_means_signed_out and _external_id(newest) is None:
+        return None
+    return newest
+
+
 def current_auth_entry(home: Path) -> AuthEntry | None:
     """Return the most recently minted login in a Grok home's auth file, or None when there is none.
 
@@ -308,6 +429,8 @@ def current_auth_entry(home: Path) -> AuthEntry | None:
     member that is an object is read as a login, and so is every member named like one
     (``ENTRY_NAME_SEPARATOR``), which must then be an object: skipped, a file whose only login was
     damaged read as nobody signed in. Any other member, such as a format version, is not a login.
+    A Cursor hub session (``CURSOR_HUB_ISSUER``) is not a login either. It is skipped before it is
+    validated, damaged or not, so it cannot hide the xAI account or make this read fail.
 
     The newest login is the one in force, including one that names nobody. An older account is then
     not signed in: the newer credential replaced it. A login with no creation time cannot be ordered
@@ -325,31 +448,45 @@ def current_auth_entry(home: Path) -> AuthEntry | None:
             present and one of them does not say when it was created, or if more than one login
             shares the newest creation time.
     """
-    try:
-        raw = read_json_object(home / AUTH_FILE_NAME)
-    except CredentialUnavailableError:
+    raw = _auth_document(home)
+    if raw is None:
         return None
     entries = []
     for name, value in raw.items():
-        if not isinstance(value, dict) and ENTRY_NAME_SEPARATOR not in name:
+        if _is_cursor_hub_name(name):
             continue
-        try:
-            entry = AuthEntry.model_validate(value)
-        except ValidationError:
-            # Why no cause is chained: the validation error holds the auth file entry it was given.
-            raise ProviderSchemaError("Grok auth file has an unexpected shape") from None
-        if _external_id(entry) is not None or ENTRY_NAME_SEPARATOR in name:
+        if not isinstance(value, dict) and not (isinstance(name, str) and ENTRY_NAME_SEPARATOR in name):
+            continue
+        entry = _validated_auth_entry(value)
+        if _external_id(entry) is not None or (isinstance(name, str) and ENTRY_NAME_SEPARATOR in name):
             entries.append(entry)
-    if not entries:
-        return None
-    if len(entries) > 1 and any(entry.create_time is None for entry in entries):
-        raise ProviderSchemaError("Grok login does not say when its credential was created")
-    newest_at = max(_created_at(entry) for entry in entries)
-    tied = [entry for entry in entries if _created_at(entry) == newest_at]
-    if len(tied) != 1:
-        raise ProviderSchemaError("Grok auth file does not identify one newest login")
-    newest = tied[0]
-    return newest if _external_id(newest) is not None else None
+    return _one_newest(entries, anonymous_means_signed_out=True)
+
+
+def cursor_hub_session(home: Path) -> AuthEntry | None:
+    """Return the Cursor hub session in ``home``, or None when that file has none.
+
+    The unified CLI refreshes this session. A quota read uses it to decide whether starting the CLI
+    would rotate a token an open session still holds. This is asked only after the xAI login was read
+    from the same file, so a file that is missing or unreadable here is not "no hub": the still-valid
+    xAI token would then stand in for a hub token this read could not see, and the CLI would start.
+    A member named as one that is not an object, or that cannot be read, refuses the file for the
+    same reason.
+
+    Raises:
+        CredentialUnavailableError: if the auth file is missing or unreadable.
+        ProviderSchemaError: if a hub member cannot be read, or the file holds more than one and they
+            cannot be ordered to a single newest session.
+    """
+    raw = read_json_object(home / AUTH_FILE_NAME)
+    entries = []
+    for name, value in raw.items():
+        if not _is_cursor_hub_name(name):
+            continue
+        if not isinstance(value, dict):
+            raise ProviderSchemaError("Grok auth file has an unexpected shape")
+        entries.append(_validated_auth_entry(value))
+    return _one_newest(entries, anonymous_means_signed_out=False)
 
 
 def _created_at(entry: AuthEntry) -> datetime:

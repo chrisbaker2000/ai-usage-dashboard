@@ -166,7 +166,7 @@ class TestState:
     ) -> None:
         state = client.get("/api/state").json()
 
-        assert [provider["provider"] for provider in state["providers"]] == ["claude", "codex", "grok"]
+        assert [provider["provider"] for provider in state["providers"]] == ["claude", "codex", "grok", "gemini"]
         claude = state["providers"][0]
         assert [account["label"] for account in claude["accounts"]] == ["Personal", "Work team"]
         active, other = claude["accounts"]
@@ -294,11 +294,24 @@ class TestState:
 
     def test_an_empty_database_still_lists_every_provider(self, client: TestClient) -> None:
         state = client.get("/api/state").json()
-        assert [len(provider["accounts"]) for provider in state["providers"]] == [0, 0, 0]
+        assert [len(provider["accounts"]) for provider in state["providers"]] == [0, 0, 0, 0]
         assert state["history"] == []
 
 
 class TestTokenEndpoint:
+    @pytest.mark.parametrize("configured", [False, True])
+    def test_gemini_zero_requires_a_configured_scanner(
+        self, tmp_path: Path, database: Database, now: datetime, configured: bool
+    ) -> None:
+        config = tmp_path / "config.toml"
+        config.write_text('[[gemini]]\nhome = "~/standing"\n' if configured else "")
+        settings = load_settings(env={"USAGEDASH_CONFIG": str(config)}, home=tmp_path)
+        app = create_app(settings, database, None, lambda: now, access_token=ACCESS_TOKEN, run_collector=False)
+        with TestClient(app, base_url=BASE_URL) as test_client:
+            totals = signed_in(test_client).get("/api/tokens").json()["provider_totals"]
+        gemini_totals = [row["totals"]["total"] for row in totals if row["provider"] == "gemini"]
+        assert gemini_totals == (["0"] if configured else [])
+
     def test_the_endpoint_validates_range_and_time_zone(self, client: TestClient, seeded: dict[str, int]) -> None:
         assert client.get("/api/tokens", params={"range": "7d", "tz": "America/New_York"}).json()["timezone"] == (
             "America/New_York"

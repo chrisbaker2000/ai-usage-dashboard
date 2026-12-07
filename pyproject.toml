@@ -1,12 +1,12 @@
 [project]
 name = "usagedash"
-version = "0.1.0"
-description = "Local dashboard tracking quota windows, reset times, and token usage across Claude, Codex, and Grok accounts"
+version = "0.2.0"
+description = "Local dashboard tracking quota windows, reset times, and token usage across Claude, Codex, Grok, and Gemini accounts"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{ name = "Chris Baker" }]
-keywords = ["claude", "codex", "grok", "usage", "quota", "macos"]
+keywords = ["claude", "codex", "grok", "gemini", "usage", "quota", "macos"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: MacOS X",

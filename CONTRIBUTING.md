@@ -54,10 +54,12 @@ code is [CLAUDE.md](CLAUDE.md). Behavior that is deliberate and should stay is i
 [docs/known-limitations.md](docs/known-limitations.md).
 
 Python and page unit checks run on a macOS runner for each pull request; browser tests run on Linux.
-Sign-in tests resolve `claude`,
-`codex`, and `grok` on `PATH` before they mock the process. A machine that has those commands
-installed already satisfies that. The runner has none, so the workflow puts an inert stand-in for
-each name on `PATH`. The stand-in is not used as a real CLI.
+Sign-in tests resolve `claude`, `codex`, `grok`, and `agy` on `PATH` before they mock the process.
+A machine that has those commands installed already satisfies that. The runner has none, so the
+workflow puts an inert stand-in for each name on `PATH`. The stand-in is not used as a real CLI.
+
+A user-visible change updates [CHANGELOG.md](CHANGELOG.md) and, when the upgrade steps change,
+[docs/upgrading.md](docs/upgrading.md). The version there matches `usagedash version`.
 
 The maintainer reviews external workflow runs before they start. Changes to `main` require a pull
 request and passing `test` and `browser` checks. Dependency updates arrive through Dependabot.

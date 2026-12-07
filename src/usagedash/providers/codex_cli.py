@@ -14,6 +14,7 @@ from typing import Any
 
 from pydantic import Field, ValidationError
 
+from usagedash import __version__
 from usagedash.errors import CredentialUnavailableError, ProviderRequestError, ProviderSchemaError
 from usagedash.models import MAX_WINDOW_SECONDS, AccountIdentity, Fact, Provider, QuotaReading, QuotaWindow
 from usagedash.paths import directory_identity
@@ -46,7 +47,7 @@ CLI_TIMEOUT_SECONDS = 45.0
 SERVICE_NAME = "Codex app-server"
 HOME_ENV = "CODEX_HOME"
 INHERITED_ENV_PREFIXES_TO_DROP = ("CODEX_", "OPENAI_")
-CLIENT_INFO = {"name": "usagedash", "title": "AI usage dashboard", "version": "0.1.0"}
+CLIENT_INFO = {"name": "usagedash", "title": "AI usage dashboard", "version": __version__}
 SECONDS_PER_MINUTE = 60
 CHATGPT_ACCOUNT_TYPE = "chatgpt"
 

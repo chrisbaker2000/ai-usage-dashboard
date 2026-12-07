@@ -21,7 +21,32 @@ class TestProvider:
             ("claude", "Claude"),
             ("codex", "Codex"),
             ("grok", "Grok"),
+            ("gemini", "Gemini"),
         ]
+
+    def test_each_provider_names_the_command_its_installer_puts_on_path(self) -> None:
+        assert {provider: provider.command_name for provider in Provider} == {
+            Provider.CLAUDE: "claude",
+            Provider.CODEX: "codex",
+            Provider.GROK: "grok",
+            Provider.GEMINI: "agy",
+        }
+
+    def test_every_provider_has_its_tokens_counted(self) -> None:
+        assert {provider: provider.tokens_are_counted for provider in Provider} == {
+            Provider.CLAUDE: True,
+            Provider.CODEX: True,
+            Provider.GROK: True,
+            Provider.GEMINI: True,
+        }
+
+    def test_only_gemini_has_a_working_login_the_dashboard_does_not_read(self) -> None:
+        assert {provider: provider.working_login_is_read for provider in Provider} == {
+            Provider.CLAUDE: True,
+            Provider.CODEX: True,
+            Provider.GROK: True,
+            Provider.GEMINI: False,
+        }
 
 
 class TestAccountIdentityInvariant:

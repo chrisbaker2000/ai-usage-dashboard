@@ -1,7 +1,8 @@
 """Settings: built-in defaults, overridden by an optional TOML file, overridden by ``USAGEDASH_*`` env vars.
 
-Each CLI's own home directory is always tracked. ``[[claude]]``, ``[[codex]]``, and ``[[grok]]`` tables in
-the TOML file add further logins, typically standing logins created with ``usagedash login``.
+Each CLI's own home directory is always tracked, except Gemini's (``_gemini_sources``). ``[[claude]]``,
+``[[codex]]``, ``[[grok]]``, and ``[[gemini]]`` tables in the TOML file add further logins, typically standing
+logins created with ``usagedash login``.
 """
 
 import io
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from usagedash.errors import ConfigError
-from usagedash.models import FULL_PERCENT
+from usagedash.models import FULL_PERCENT, Provider
 from usagedash.private import read_file_only_owner_can_change
 
 # Why: the API serves account emails and usage history over plain HTTP, protected by a token meant for
@@ -73,7 +74,7 @@ class ClaudeSourceConfig:
 
 @dataclass(frozen=True, slots=True)
 class HomeSourceConfig:
-    """One Codex or Grok home directory holding a login."""
+    """One Codex, Grok, or Gemini home directory holding a login."""
 
     home: Path
     mode: SourceMode
@@ -86,6 +87,7 @@ class Binaries:
     claude: str
     codex: str
     grok: str
+    gemini: str = "agy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,6 +103,7 @@ class Settings:
     claude_sources: tuple[ClaudeSourceConfig, ...]
     codex_sources: tuple[HomeSourceConfig, ...]
     grok_sources: tuple[HomeSourceConfig, ...]
+    gemini_sources: tuple[HomeSourceConfig, ...]
     binaries: Binaries
 
     @property
@@ -110,6 +113,10 @@ class Settings:
     @property
     def standing_homes_dir(self) -> Path:
         return self.data_dir / STANDING_HOMES_DIR_NAME
+
+    @property
+    def working_home(self) -> Path:
+        return self.claude_sources[0].config_dir.parent
 
     @property
     def host(self) -> str:
@@ -220,6 +227,7 @@ def _settings_from(environment: Mapping[str, str], home_dir: Path, file_may_be_a
         claude_sources=_claude_sources(file_values.get("claude"), home_dir),
         codex_sources=_home_sources(file_values.get("codex"), home_dir / ".codex", home_dir, "codex"),
         grok_sources=_home_sources(file_values.get("grok"), home_dir / ".grok", home_dir, "grok"),
+        gemini_sources=_gemini_sources(file_values.get("gemini"), home_dir),
         binaries=_binaries(file_values.get("binaries"), home_dir, environment),
     )
 
@@ -392,6 +400,28 @@ def _home_sources(raw: object, default: Path, home: Path, section: str) -> tuple
     return tuple(sources)
 
 
+def _gemini_sources(raw: object, home: Path) -> tuple[HomeSourceConfig, ...]:
+    """Read the ``[[gemini]]`` tables. Unlike every other provider, the default home is not tracked.
+
+    Antigravity keeps no login a dashboard can read without running its CLI, and running it in the home
+    the user works in would load that home's plugins and refresh the working session's token on every
+    poll. So a Gemini login is always a standing login, read in CLI mode.
+
+    Raises:
+        ConfigError: if a table has no home, or asks for direct mode.
+    """
+    sources = []
+    for table in _tables(raw, "gemini"):
+        path = _expand(_string_field(table, "home", "gemini"), home)
+        if path is None:
+            raise ConfigError("[[gemini]] requires home")
+        if _mode(table, "gemini") is not SourceMode.CLI:
+            raise ConfigError('[[gemini]] supports only mode = "cli"; Gemini has no direct reader')
+        sources.append(HomeSourceConfig(home=path, mode=SourceMode.CLI))
+    _reject_duplicates([source.home for source in sources], "gemini")
+    return tuple(sources)
+
+
 def _reject_duplicates(paths: list[Path], section: str) -> None:
     seen: set[Path] = set()
     for path in paths:
@@ -418,27 +448,43 @@ def _binaries(raw: object, home: Path, environment: Mapping[str, str]) -> Binari
         claude=_binary(table, "claude", home, home / ".local" / "bin" / "claude", environment),
         codex=_binary(table, "codex", home, None, environment),
         grok=_binary(table, "grok", home, home / ".grok" / "bin" / "grok", environment),
+        gemini=_binary(
+            table,
+            "gemini",
+            home,
+            home / ".local" / "bin" / Provider.GEMINI.command_name,
+            environment,
+            command=Provider.GEMINI.command_name,
+        ),
     )
 
 
 def _binary(
-    table: Mapping[str, Any], name: str, home: Path, usual_location: Path | None, environment: Mapping[str, str]
+    table: Mapping[str, Any],
+    name: str,
+    home: Path,
+    usual_location: Path | None,
+    environment: Mapping[str, str],
+    *,
+    command: str | None = None,
 ) -> str:
     """Resolve an executable: the environment's (``binary_env``), the configured path, its usual install
-    location, or whatever PATH finds, in that order.
+    location, or whatever PATH finds for ``command`` (``name`` when not given), in that order. ``name`` is
+    the setting's name, in the environment variable and under ``[binaries]``.
 
     What PATH finds is made absolute: through an empty or relative entry it is found relative to the
     working directory, and ``agent install`` pins only an absolute path, so it would leave that CLI to
     be looked up again by the agent, in another directory. A name PATH does not find is returned as
-    it is. An environment override equal to this tool's bare name requests PATH-only lookup, without
+    it is. An environment override equal to this tool's bare command requests PATH-only lookup, without
     later default-directory or config-file discovery; agent install records that when the CLI is absent.
 
     Raises:
         ConfigError: if an override is not text, or is relative other than that exact environment sentinel.
             Configured paths always follow the same absolute-path rule as other paths.
     """
-    if environment.get(binary_env(name)) == name:
-        return name
+    bare = name if command is None else command
+    if environment.get(binary_env(name)) == bare:
+        return bare
     from_environment = _expand(environment.get(binary_env(name)), home)
     if from_environment is not None:
         return str(from_environment)
@@ -447,8 +493,8 @@ def _binary(
         return str(configured)
     if usual_location is not None and usual_location.exists():
         return str(usual_location)
-    found = shutil.which(name)
-    return name if found is None else str(Path(found).absolute())
+    found = shutil.which(bare)
+    return bare if found is None else str(Path(found).absolute())
 
 
 def standing_source_table(provider_section: str, standing_home: Path) -> str:

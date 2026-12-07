@@ -151,9 +151,14 @@ class OpenSessionFile:
         self._before_start = b""
         self._tail = b""
         self.end_offset = 0
+        self._full_prefix = False
+        self._prefix_hash = hashlib.sha256()
 
-    def resume(self, cursor: FileCursor | None, saved_anchor: object) -> bool:
+    def resume(self, cursor: FileCursor | None, saved_anchor: object, *, saved_prefix: str | None = None) -> bool:
+        """Resume matching bytes; a non-None prefix digest opts into full-prefix verification."""
         self._start_offset, self._before_start = 0, b""
+        self._full_prefix = saved_prefix is not None
+        self._prefix_hash = hashlib.sha256()
         if cursor is None or not 0 <= cursor.byte_offset <= self._stat.st_size:
             return False
         if recorded_file_was_replaced(cursor.state, self._stat):
@@ -161,6 +166,12 @@ class OpenSessionFile:
         before = self._before(cursor.byte_offset)
         if saved_anchor != anchor_of(before):
             return False
+        if self._full_prefix:
+            for chunk in self._chunks(0, cursor.byte_offset):
+                self._prefix_hash.update(chunk)
+            if self._prefix_hash.hexdigest() != saved_prefix:
+                self._prefix_hash = hashlib.sha256()
+                return False
         self._start_offset, self._before_start = cursor.byte_offset, before
         return True
 
@@ -180,7 +191,7 @@ class OpenSessionFile:
         """
         self._tail = self._before_start
         self.end_offset = self._start_offset
-        read = hashlib.sha256(self._before_start)
+        read = self._prefix_hash.copy() if self._full_prefix else hashlib.sha256(self._before_start)
         self._handle.seek(self._start_offset)
         for line in self._handle:
             if not line.endswith(b"\n"):
@@ -189,8 +200,15 @@ class OpenSessionFile:
             self._tail = (self._tail + line)[-ANCHOR_BYTES:]
             read.update(line)
             yield line
-        if self._held_now(self._start_offset - len(self._before_start), self.end_offset) != read.digest():
+        verify_start = 0 if self._full_prefix else self._start_offset - len(self._before_start)
+        if self._held_now(verify_start, self.end_offset) != read.digest():
             raise SessionFileChangedError("the file was rewritten while it was being read")
+        self._prefix_hash = read
+
+    @property
+    def prefix_digest(self) -> str:
+        """SHA-256 of the consumed prefix when resume opted into full-prefix verification."""
+        return self._prefix_hash.hexdigest()
 
     @property
     def anchor(self) -> str:
@@ -213,14 +231,18 @@ class OpenSessionFile:
 
     def _held_now(self, start: int, end: int) -> bytes:
         held = hashlib.sha256()
+        for chunk in self._chunks(start, end):
+            held.update(chunk)
+        return held.digest()
+
+    def _chunks(self, start: int, end: int) -> Iterator[bytes]:
         offset = start
         while offset < end:
             chunk = os.pread(self._handle.fileno(), min(REREAD_CHUNK_BYTES, end - offset), offset)
             if not chunk:
                 break
-            held.update(chunk)
+            yield chunk
             offset += len(chunk)
-        return held.digest()
 
 
 @contextmanager

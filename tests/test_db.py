@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from tests.factories import make_identity, make_reading, make_window
+from tests.factories import PERSONA_EMAIL, make_identity, make_reading, make_window
 from usagedash import db
 from usagedash.db import Database, FileCursor, MessageUsage, SeenMessage
 from usagedash.errors import ConfigError, StoreError
@@ -112,6 +112,64 @@ class TestAccountRegistration:
             assert db.find_account_id(conn, Provider.GROK, "shared-id") is None
 
         assert claude != codex
+
+    def test_a_grok_account_known_by_email_keeps_its_row_when_its_provider_id_changes(
+        self, database: Database, now: datetime
+    ) -> None:
+        """whoami's Cursor user id replaces the xAI user id the same email was stored under."""
+        with database.connect() as conn:
+            original = db.upsert_account(
+                conn,
+                make_identity(Provider.GROK, "xai-user", email="person@example.test", label="Grok - Personal"),
+                now,
+            )
+            assert db.rename_account(conn, original, "Grok - Personal")
+            adopted = db.upsert_account(
+                conn,
+                make_identity(
+                    Provider.GROK, "4242", email="Person@example.test", label="person@example.test", plan="Ultra"
+                ),
+                now,
+            )
+            accounts = db.list_accounts(conn)
+
+        assert adopted == original
+        assert len(accounts) == 1
+        assert (accounts[0].external_id, accounts[0].label, accounts[0].plan, accounts[0].email) == (
+            "4242",
+            "Grok - Personal",
+            "Ultra",
+            "Person@example.test",
+        )
+
+    def test_a_grok_account_with_a_different_email_is_not_rekeyed(self, database: Database, now: datetime) -> None:
+        with database.connect() as conn:
+            first = db.upsert_account(conn, make_identity(Provider.GROK, "xai-a", email="person@example.test"), now)
+            second = db.upsert_account(conn, make_identity(Provider.GROK, "4242", email="other@example.test"), now)
+            ids = {account.id: account.external_id for account in db.list_accounts(conn)}
+
+        assert first != second
+        assert ids == {first: "xai-a", second: "4242"}
+
+    def test_two_grok_accounts_that_already_share_an_email_are_not_folded_together(
+        self, database: Database, now: datetime
+    ) -> None:
+        with database.connect() as conn:
+            first = db.upsert_account(conn, make_identity(Provider.GROK, "xai-a", email="shared@example.test"), now)
+            second = db.upsert_account(conn, make_identity(Provider.GROK, "xai-b", email="other@example.test"), now)
+            conn.execute("UPDATE accounts SET email = ? WHERE id = ?", ("shared@example.test", second))
+            third = db.upsert_account(conn, make_identity(Provider.GROK, "4242", email="shared@example.test"), now)
+            ids = {account.external_id for account in db.list_accounts(conn)}
+
+        assert third not in {first, second}
+        assert ids == {"xai-a", "xai-b", "4242"}
+
+    def test_another_provider_keeps_two_accounts_that_share_an_email(self, database: Database, now: datetime) -> None:
+        with database.connect() as conn:
+            first = db.upsert_account(conn, make_identity(Provider.CLAUDE, "org-a", email=PERSONA_EMAIL), now)
+            second = db.upsert_account(conn, make_identity(Provider.CLAUDE, "org-b", email=PERSONA_EMAIL), now)
+
+        assert first != second
 
     @pytest.mark.parametrize(
         ("stored", "incoming", "expected"),

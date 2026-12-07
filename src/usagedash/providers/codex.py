@@ -185,7 +185,10 @@ def require_main_limit(main_windows: list[QuotaWindow], service: str) -> list[Qu
 
 
 def unreadable_limits_fact(count: int) -> Fact:
-    """Say on the account's card that Codex reported limits the dashboard could not read.
+    """Say on the account's card that the provider reported limits the dashboard could not read.
+
+    Used by both Codex sources and by Gemini (``gemini_cli.parse_usage``). Each caller logs every limit it
+    leaves out, by position, because the fact says the log tells which.
 
     Why a fact and not a failed reading: an extra limit is a per-feature pool that never blocks the
     account, and failing the whole reading over one would hide the main limit, which is what decides

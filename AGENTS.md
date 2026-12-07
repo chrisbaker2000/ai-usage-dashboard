@@ -34,3 +34,5 @@ the actual dashboard with those fixtures into `docs/images/`.
 - Add regression coverage for changed behavior. Keep UI styling in `src/usagedash/static/styles.css`.
 - Pin GitHub Actions to full commit SHAs, with a version comment. Dependabot keeps them current.
 - Work on a branch and open a PR. See `CONTRIBUTING.md` for checks and `SECURITY.md` for private reports.
+- A user-visible change updates `CHANGELOG.md`. The version there matches `__version__` and `pyproject.toml`.
+  Upgrade steps live in `docs/upgrading.md`.

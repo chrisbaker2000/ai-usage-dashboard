@@ -20,7 +20,7 @@ from pathlib import Path
 import pytest
 
 from tests.fakes.fake_run import FakeRun
-from usagedash import agent, cli, doctor, executables
+from usagedash import __version__, agent, cli, doctor, executables
 from usagedash.config import Binaries, Settings, load_settings
 from usagedash.doctor import Finding, HealthKind, HealthResult, Level, PortHolder, SettingsOutcome
 from usagedash.errors import ConfigError, UsageDashError
@@ -2536,7 +2536,14 @@ class TestTheReport:
 
         text = doctor.render(findings, tmp_path)
 
-        assert text.splitlines()[:4] == ["[ok  ] fine", "[FAIL] broken", "       because", "       -> do this"]
+        assert text.splitlines()[:6] == [
+            f"usagedash {__version__}",
+            "",
+            "[ok  ] fine",
+            "[FAIL] broken",
+            "       because",
+            "       -> do this",
+        ]
         assert "Result: 1 problem found." in text
         assert doctor.ISSUE_HINT in text
 

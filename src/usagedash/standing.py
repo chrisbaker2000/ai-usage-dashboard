@@ -18,12 +18,14 @@ from pathlib import Path
 from usagedash.config import (
     CLAUDE_ACCOUNT_FILE_NAME,
     ClaudeSourceConfig,
+    HomeSourceConfig,
     Settings,
     SourceMode,
     standing_source_table,
 )
 from usagedash.errors import ConfigError
 from usagedash.executables import checked_command, checked_executable, checked_link_target, execution_environment
+from usagedash.home_keychain import holds_item, prepare_home_keychain
 from usagedash.models import Provider
 from usagedash.paths import directory_identity, same_directory
 from usagedash.private import (
@@ -32,12 +34,13 @@ from usagedash.private import (
     ensure_no_other_account_can_redirect,
     ensure_only_owner_can_change,
     ensure_private_directory,
+    entry_exists,
     open_private_file,
     read_file_only_owner_can_change,
     restrict_to_owner,
     what_lets_another_account_change,
 )
-from usagedash.providers import claude_cli, codex_cli, grok_cli
+from usagedash.providers import claude_cli, codex_cli, gemini_cli, grok_cli
 
 NAME_PATTERN = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 TEMPORARY_SUFFIX_BYTES = 8
@@ -46,12 +49,20 @@ _LOGIN_ARGUMENTS: dict[Provider, tuple[str, ...]] = {
     Provider.CLAUDE: ("auth", "login"),
     Provider.CODEX: ("login",),
     Provider.GROK: ("login",),
+    # Why no arguments: agy has no login command. Its interactive start signs in a home that has no login.
+    Provider.GEMINI: (),
 }
 _CLI_ENVIRONMENTS: dict[Provider, Callable[[Mapping[str, str], Path], dict[str, str]]] = {
     Provider.CLAUDE: claude_cli.cli_environment,
     Provider.CODEX: codex_cli.cli_environment,
     Provider.GROK: grok_cli.cli_environment,
+    Provider.GEMINI: gemini_cli.cli_environment,
 }
+_VENDOR_LOG_LINKS: dict[tuple[str, ...], tuple[str, ...]] = {
+    ("debug", "latest"): ("debug",),
+    (".gemini", "antigravity-cli", "cli.log"): (".gemini", "antigravity-cli", "log"),
+}
+"""Links a vendor CLI keeps to its newest log, and the directory, relative to the home, each must point into."""
 
 
 def standing_home(settings: Settings, provider: Provider, name: str) -> Path:
@@ -87,7 +98,7 @@ def is_registered(settings: Settings, provider: Provider, home: Path) -> bool:
             if _stored_as_this_home(source.config_dir, home)
         ]
     else:
-        sources = settings.codex_sources if provider is Provider.CODEX else settings.grok_sources
+        sources = _home_sources(settings, provider)
         listed = [(source.mode, source.home) for source in sources if _stored_as_this_home(source.home, home)]
     if any(mode is not SourceMode.CLI for mode, _spelling in listed):
         raise ConfigError(
@@ -97,6 +108,15 @@ def is_registered(settings: Settings, provider: Provider, home: Path) -> bool:
     for _mode, spelling in listed:
         _refuse_a_listed_spelling_another_account_can_redirect(spelling, home)
     return bool(listed)
+
+
+def _home_sources(settings: Settings, provider: Provider) -> tuple[HomeSourceConfig, ...]:
+    """Return the logins listed for a provider whose logins are named by a home directory (all but Claude)."""
+    return {
+        Provider.CODEX: settings.codex_sources,
+        Provider.GROK: settings.grok_sources,
+        Provider.GEMINI: settings.gemini_sources,
+    }[provider]
 
 
 def _refuse_a_listed_spelling_another_account_can_redirect(listed: Path, home: Path) -> None:
@@ -190,29 +210,30 @@ def _entry_another_account_could_change(home: Path) -> str | None:
 
 
 def _checked_vendor_output_link(home: Path, entry: Path) -> bool:
-    """Accept only private Claude debug/latest or trusted Codex tmp/arg0 helpers; other links stay refused.
+    """Accept only a vendor's newest-log link into its private log directory (Claude ``debug/latest``, agy
+    ``cli.log``) or trusted Codex tmp/arg0 helpers; other links stay refused.
 
     Raises:
         ConfigError: if a recognized link or its target is unsafe or unexaminable.
     """
     relative = entry.relative_to(home).parts
-    debug = relative == ("debug", "latest")
+    log_directory = _VENDOR_LOG_LINKS.get(relative)
     helper = (
         len(relative) == 4
         and relative[:2] == ("tmp", "arg0")
         and relative[-1] in {"apply_patch", "applypatch", "codex-execve-wrapper"}
     )
-    if not (debug or helper):
+    if log_directory is None and not helper:
         return False
     try:
         if os.lstat(entry).st_uid != os.geteuid():
             raise ConfigError(f"cannot use {entry}: the output link belongs to another account")
-        if helper:
+        if log_directory is None:
             checked_executable(entry, "vendor helper")
             return True
         target = checked_link_target(entry)
-        if target.parent != (home / "debug").resolve():
-            raise ConfigError(f"cannot use {entry}: the output link leaves its debug directory")
+        if target.parent != home.joinpath(*log_directory).resolve():
+            raise ConfigError(f"cannot use {entry}: the output link leaves its log directory")
         ensure_no_ancestor_lets_another_account_replace(target)
         ensure_only_owner_can_change(target.parent)
         try:
@@ -240,13 +261,7 @@ def _config_file_is_present(config_path: Path) -> bool:
     Raises:
         ConfigError: if the path cannot be examined.
     """
-    try:
-        os.lstat(config_path)
-    except FileNotFoundError:
-        return False
-    except (OSError, ValueError) as error:
-        raise ConfigError(f"cannot examine {config_path}: {type(error).__name__}") from error
-    return True
+    return entry_exists(config_path)
 
 
 def _settings_listed_now(settings: Settings, load: SettingsLoader) -> Settings:
@@ -489,6 +504,7 @@ def login_command(settings: Settings, provider: Provider) -> list[str]:
         Provider.CLAUDE: settings.binaries.claude,
         Provider.CODEX: settings.binaries.codex,
         Provider.GROK: settings.binaries.grok,
+        Provider.GEMINI: settings.binaries.gemini,
     }[provider]
     return [binary, *_LOGIN_ARGUMENTS[provider]]
 
@@ -573,8 +589,10 @@ def run_login(settings: Settings, provider: Provider, home: Path) -> int:
     Raises:
         ConfigError: if the vendor CLI cannot be started, the config directory or a directory above
             it lets another account replace the file that names the binary, a listed Claude
-            spelling has an ancestor another account can replace, or a listed Claude account file
-            is not the ``.claude.json`` this sign-in writes in the prepared home.
+            spelling has an ancestor another account can replace, a listed Claude account file
+            is not the ``.claude.json`` this sign-in writes in the prepared home, a Gemini home's
+            keychain cannot be prepared, or agy ended without storing a Gemini login in the home or whether
+            it did cannot be told.
     """
     _refuse_replaceable_config_directory(settings.config_path)
     command = login_command(settings, provider)
@@ -584,15 +602,46 @@ def run_login(settings: Settings, provider: Provider, home: Path) -> int:
         if source is not None:
             _refuse_claude_account_file_the_sign_in_will_not_write(source, home)
             credential_dir = source.config_dir
+    if provider is Provider.GEMINI:
+        # Why before the CLI: agy stores the login in whatever keychain is the default for HOME, and with
+        # none prepared it has nowhere to keep it.
+        prepare_home_keychain(home)
     environment = login_environment(provider, home, os.environ, credential_dir=credential_dir)
     try:
-        cwd = Path.cwd()
+        # Why the home for Gemini: agy records the directory it starts in as a trusted workspace, in the
+        # home's settings, and the shell's own directory is nothing this login should trust.
+        cwd = home if provider is Provider.GEMINI else Path.cwd()
         environment = execution_environment(environment, cwd, helper_directory=settings.data_dir)
         completed = subprocess.run(
-            checked_command(command, environment, cwd, fallback_name=provider.value),
+            checked_command(command, environment, cwd, fallback_name=provider.command_name),
             env=environment,
+            cwd=cwd,
             check=False,
         )
     except OSError as error:
         raise ConfigError(f"could not start {command[0]}: {type(error).__name__}") from error
+    if provider is Provider.GEMINI and completed.returncode == 0:
+        _refuse_a_gemini_session_that_stored_no_login(home)
     return completed.returncode
+
+
+def _refuse_a_gemini_session_that_stored_no_login(home: Path) -> None:
+    """Refuse to count a cleanly ended agy session as a sign-in unless the home's keychain now holds a login.
+
+    agy has no login command, so its exit status says only that the session ended: quitting before
+    signing in exits 0 too. The keychain item is looked up by its attributes, never read.
+
+    Raises:
+        ConfigError: if the item is absent, or whether it is there cannot be told; each says which.
+    """
+    stored = holds_item(home, gemini_cli.LOGIN_KEYCHAIN_SERVICE, gemini_cli.LOGIN_KEYCHAIN_ACCOUNT)
+    if stored is None:
+        raise ConfigError(
+            "could not tell whether agy stored a Gemini login in this home: the keychain lookup failed; "
+            "run the command again"
+        )
+    if not stored:
+        raise ConfigError(
+            "agy ended without storing a Gemini login in this home; run the command again and finish "
+            "signing in before quitting agy"
+        )

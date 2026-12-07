@@ -1,14 +1,17 @@
 # Known limitations
 
-Install, everyday use, and the meaning of the page are in the [README](../README.md). This file
-records behaviour that is deliberate and understood, so it is not taken for a defect or fixed in a
-way that was already tried.
+Install is in the [README](../README.md). Everyday use is in [Usage](usage.md). How the pieces fit
+is in [Architecture](architecture.md). This file records behaviour that is deliberate and
+understood, so a later change does not treat it as a defect or revive an approach that was already
+tried.
 
 - [A Claude response first seen after part of it has expired](#a-claude-response-first-seen-after-part-of-it-has-expired)
 - [A Codex map entry is kept when the main pool names no meter](#a-codex-map-entry-is-kept-when-the-main-pool-names-no-meter)
 - [The access token is created once and stays valid](#the-access-token-is-created-once-and-stays-valid)
 - [What `agent install` and `usagedash doctor` can and cannot tell you](#what-agent-install-and-usagedash-doctor-can-and-cannot-tell-you)
 - [The retail API cost uses the short-prompt standard rate](#the-retail-api-cost-uses-the-short-prompt-standard-rate)
+- [Gemini quota is read only from standing logins](#gemini-quota-is-read-only-from-standing-logins)
+- [A standing Grok home signed in before the unified CLI](#a-standing-grok-home-signed-in-before-the-unified-cli)
 
 ## A Claude response first seen after part of it has expired
 
@@ -221,7 +224,8 @@ different project.
 ## The retail API cost uses the short-prompt standard rate
 
 The token section prices each account's tokens at the vendors' published pay-as-you-go rates
-(`pricing.py`, tables read 2026-10-08, and any rates fetched since; see
+(`pricing.py`, snapshot updated 2026-11-04 with Gemini; other vendor tables read 2026-10-08; Claude
+Fable 5.2 and Mythos 5.2 added 2026-11-10; and any rates fetched since, see
 [Fetched rates](#fetched-rates)). The figure is what those tokens would have cost on the API.
 It is not the subscription charge.
 
@@ -238,8 +242,42 @@ the rate at or below 100,000 prompt tokens.
 `grok-4.6` models. `grok-4.7-fast` is a different product and is not priced. xAI publishes no
 cache-write rate, so a Grok model that recorded cache writes is left out of the dollar total.
 
+Antigravity stores extra words on a published model id (`gemini-4-hydrogen-tiered-high`,
+`gemini-4-carbon-medium`, `claude-opus-5-5-low`). On the Gemini account, a stored id with no
+rate of its own is priced as the longest published id, listed or fetched, that it starts with
+at a hyphen. An exact rate for the full stored id wins, including a longer fetched id. The
+stored name stays as Antigravity wrote it. A leftover segment of `lite`, `fast`, `build`, or
+`preview` leaves the row unpriced when that full id has no rate of its own. A leftover segment
+that contains a digit does too, so `claude-opus-5-6` is not priced as `claude-opus-5`. An id
+that is itself on the price list, such as `gemini-3.5-flash-lite` or `gemini-3.1-pro-preview`,
+uses its own rate. The same prefix is not applied to a Codex, Grok, or Claude account row.
+`grok-4.7-build` remains the explicit alias for `grok-4.7`.
+
+Antigravity also stores Claude model ids on the Gemini account, sometimes with dots
+(`claude-opus-5.5`) and sometimes with extra words (`claude-opus-5-5-tiered-low`). Those rows
+use Claude's published short-prompt rate, including Claude's cache-write rate when the row
+recorded cache writes. A dated snapshot is resolved before that prefix. An exact rate for
+the stored id wins, including a rate for the dated id when one effort word follows it.
+Otherwise `claude-haiku-4-5-20251001-low` uses `claude-haiku-4-5`.
+A date after another word, such as `claude-opus-5-5-tiered-20261001`, stays unpriced.
+A Claude id stored under Codex or Grok is not priced from Claude's table.
+A row whose model is `unknown` stays unpriced.
+
 `gpt-5.6-sol` uses the published standard rate. That rate is promotional at least through
 21 November 2026.
+
+Gemini models use Google's published standard short-prompt rates (at or below 200,000 prompt tokens).
+Google publishes no per-token cache-write rate on the standard pay-as-you-go tier, so a Gemini model
+that recorded cache writes is left out of the dollar total.
+
+The Gemini rate snapshot was added on 2026-11-04; Carbon was added on 2026-11-11; Hydrogen was
+added on 2026-11-16 ($1.50 input, $0.075 cache read, and $7.50 output per million tokens).
+The Carbon and Argon rates in the listed table are promotional through
+30 November 2026, and 3.8 Flash through 31 December 2026, per
+[Google's pricing page](https://aistudio.google.com/docs/pricing). 3.6 Flash's listed cache-read
+rate is the 2026-11-04 figure. A successful check stores the page's current cache-read rate in
+its place. The static table does not automatically switch rates on promo dates or apply historical
+rates by request date.
 
 The page rounds each shown figure to the nearest dollar. The all-accounts row adds those rounded
 figures, so it can differ by a dollar from rounding the exact combined total. Half a dollar rounds
@@ -254,32 +292,173 @@ qualifiers the vendors bill on.
 
 ### Fetched rates
 
-**Check rates** and `usagedash rates update` read each vendor's pricing page through Firecrawl and
-store the rates it states (`rate_updates.py`, `rate_pages.py`). A fetched rate replaces the listed one
-for its model, and prices a model the listed table lacks. The same assumptions hold for a fetched
-rate: short prompt, standard tier, Claude's 5-minute cache write, OpenAI's 30-minute cache write.
+**Check rates** and `usagedash rates update` read the Claude, OpenAI, Gemini, and xAI pricing pages through
+Firecrawl and store the rates each states (`rate_updates.py`, `rate_pages.py`). A fetched rate
+replaces the listed one for its model, and prices a model the listed table lacks. The same
+assumptions hold for a fetched rate: short prompt, standard tier, Claude's 5-minute cache write,
+OpenAI's 30-minute cache write.
 
 - **A rate applies to every hour shown, not from the day it changed.** The store keeps one rate per
   model. After a vendor changes a price, usage from before the change is priced at the new rate too.
   A per-hour rate history was judged not worth it for a comparison figure.
 - **A model a page no longer lists keeps the last rate it had.** Vendors drop older models from the
   page while their tokens are still in the store. `usagedash rates reset` removes every fetched rate.
-- **The readers follow each page's layout as it was on 2026-11-10.** Each finds one table by its
-  column headings. A page whose layout changed is refused whole and reported next to the button; its
-  vendor's rates stay as they were. It is not read loosely: Firecrawl's model-based extraction was
-  tried first and returned a price as a sentence, a blank where the page stated a price, and one
+- **The readers follow each page's observed layout** (2026-11-10; Gemini 2026-11-16). The Claude and xAI readers each
+  find one table by its exact heading row. The OpenAI reader takes every table under the label
+  `Standard`, and each must be one that label carried on that day: a model table, whose heading row
+  holds `Model`, `Input`, and `Output`, may hold `Category`, `Cached input`, `30m write`, and
+  `12h write`, and holds nothing else and no name twice; or the images or fine-tuning table, known
+  by its whole heading set and not read. Any other table under that label refuses the page, whatever
+  was renamed in it. Under `Batch`, `Flex`, `Fast`, or `Ultrafast` a model table is passed over.
+  The same is true of two captions seen on 2026-11-26 that sit directly above a model table and
+  are not the standard rate: the sentence that introduces GPT-6.2's temporary Ultrafast price,
+  and `GPT-6.2 list rates`. Under any other label a model table refuses the page. A later model
+  in one category is printed without the category cell; that row is read only when it starts with
+  the model id. The xAI heading row names its three columns twice, so the
+  group row above it, which says the first three are the short-context prices, is required. A page
+  whose layout changed in a way a reader checks is refused whole and reported next to the button;
+  its vendor's rates stay as they were. It is not read loosely: Firecrawl's model-based extraction
+  was tried first and returned a price as a sentence, a blank where the page stated a price, and one
   model of eight.
-- **A damaged table refuses the page; a model the page leaves out is not damage.** A row must have
-  one cell for each column and name a model, a heading may not repeat, and a table line must be
-  delimited at both ends. Only Claude's `Additional models` label and its longer-prompt row directly
-  under a model are passed over. What a reader cannot tell apart is a page that omits a model by
-  mistake from one where the vendor stopped listing it: both are a row that is not there. That model
+- **A damaged table refuses the page; a model the page leaves out is not damage.** For Claude,
+  OpenAI, and xAI, each row below a table's heading row must have one cell per column and name exactly
+  one model. The exception is an OpenAI row that continues a category: it omits that cell and is read
+  when it starts with the model id. A table line must be delimited at both ends, and a price cell must
+  state one dollar amount and no second one. Only
+  Claude's `Additional models` label and its longer-prompt row directly
+  under a model are passed over there. Rows above the heading row, which are the page's own group
+  headings, are not read (xAI's group row is the exception), and a row made only of dashes is a
+  delimiter. A run of table lines must open with a heading row and then a delimiter row, so a table
+  cut in two by a blank line, or by a row that lost both its delimiters, refuses the page instead of
+  ending the table there. What a reader cannot tell apart is a page that omits a model by mistake from one where the vendor stopped listing it: both are a row that is not there. That model
   keeps the rate it has, which is the behaviour for a dropped model above. Refusing a page for
   listing fewer models than the last fetch was considered and not done: vendors do remove models,
   and every later check would then be refused.
+- **A reader refuses the changes it checks for, and a change that keeps every checked thing is
+  read.** Each reader checks the headings, the row and cell shapes, and the labels named above. A
+  vendor can change what a page means and keep all of those: give a column a new meaning under its
+  old heading (the `5m writes` column holding another duration's price), put a table
+  under a label the reader knows for another tier (a standard table under `Batch` is passed over, a
+  batch table under `Standard` is read), change an OpenAI table's label and one of its headings at
+  once (it is then neither under `Standard` nor recognisable as a model table, and is passed over
+  like the audio tables), print a promotional price in a plain cell with the
+  promotion explained in a paragraph, or reword a paragraph that qualifies the tables and is not the
+  line directly above one. Such a
+  page is read, and the amounts it prints are stored. This is accepted for three reasons. The
+  alternative is to compare the page with a remembered copy and refuse any difference, which
+  refuses every routine edit a vendor makes. The figure is a comparison estimate and not a charge.
+  And a rate that moves is not silent: the status line names every model whose rate changed, with
+  the rate before and after, and `usagedash rates reset` returns to the listed table.
+- **Gemini refreshes use standard paid text-token rates.** The reader selects text modalities and
+  prompts at or below 200k tokens, excludes hourly cache storage, and excludes specialized products
+  (media, embeddings, robotics, and the Decisions API) by model id. A renamed general-purpose
+  text-token feature still refuses the page. Promotional dates are resolved using the UTC check
+  date. New general-purpose model IDs are discovered from the page. Ambiguous prices or changed
+  table layouts fail the Gemini update and preserve stored rates. On 2026-11-16 the Decisions API
+  section was what made a check refuse the whole page; leaving that section in the text-token
+  feature check would keep every later Gemini rate at its last successful read. Promotions change
+  when another check runs; there is no background rate refresh or historical repricing by request
+  date. Models omitted by Google retain their previous rate.
 - **OpenAI's page lists only its current models.** An older model, `gpt-5.6-sol` for one, is priced
   from the listed table until the code changes.
 - **A Claude model is named from its display name**: `Claude Fable 5.2` becomes `claude-fable-5-2`.
   A model whose id does not follow its name that way is not matched and stays on the listed table.
-- **Nothing checks rates on a schedule.** Each check spends Firecrawl credits (one per page) and is
-  the only request this dashboard sends to a host that is not a vendor's own, so it runs when asked.
+- **Nothing checks rates on a schedule.** Each check sends four requests, one per page, and spends
+  a Firecrawl credit for each. They are the only requests this dashboard sends to a host that is not
+  a vendor's own, so a check runs when asked.
+- **The note under the heading dates the newest fetched rate only**, by the day in the viewer's time
+  zone. A check that fails for one
+  page, or a page that drops a model, leaves older rates in use, and the note does not date those.
+- **The button's request logic is tested in Node.** `tests/js/rate-update.test.js` drives the
+  page's own module through a refused update, an unreachable dashboard, and the retry, against the
+  signed fake dashboard the other page tests use. Playwright (`npm run test:browser`) covers the
+  page layout with synthetic accounts. It does not complete a live rate fetch, so a browser's own
+  network error on that button is not what those tests exercise.
+
+## A standing Grok home signed in before the unified CLI
+
+Grok 2.0 reads the plan with `grok usage --json`. On grok 2.0.6 that command succeeds in a home
+that holds a Cursor hub session (`cursor::session` in `auth.json`) and does not rewrite the auth
+file, including when the xAI access token has already expired. A standing home whose file has only
+the xAI login is reported as not signed in. The CLI is not asked to refresh that login, and the
+old agent billing call is not used: grok 2.0 does not implement it, and starting it can refresh a
+credential. Sign in again with `usagedash login grok`. Until then the card keeps its last
+successful reading. When the working home holds a hub session, the account is whoever
+`grok whoami` names (grok 2.0.7, 2026-12-02). That can be a different person from the xAI member
+left in the same file: `grok usage` answers for the whoami account, and an earlier reading stored
+under the xAI member stays on that member's card. The hub session's own user id is not an account.
+The read, and asking who is signed in, run only while that session's token is one the CLI could
+send and has more than five minutes left. A hub that cannot be read is not reported as the xAI
+member, and a reading is stored under that member only when the hub is confirmed absent before
+and after it. The read does not refresh the xAI access token. `grok usage` does not report the prepaid balance the older billing
+answer did, so a new reading does not show that line. The background service that command starts
+runs in a private directory, so a poll does not seed or close the interactive home's sessions and
+does not load its MCP servers. A connector whose saved login has already lost its refresh token
+stays signed out until it is authenticated again in Grok. This dashboard does not write that store.
+
+## Gemini quota is read only from standing logins
+
+Gemini is read through Google's Antigravity CLI, `agy -p /usage --output-format json`
+(`providers/gemini_cli.py`), verified on agy 1.4.10 on 2026-10-29. That answer starts no conversation
+and reports zero turns and zero tokens.
+
+- **No working-login quota reading.** agy keeps no login the dashboard can read without running agy, and
+  running it in `~/.gemini` on every poll would load that home's plugins and refresh the working
+  session's token. `config._gemini_sources` therefore tracks no default home and refuses
+  `mode = "direct"`. A Gemini account's quota card appears only after `usagedash login gemini`.
+- **Token counts come from Antigravity's JSONL transcripts.** `scanners/gemini.py` scans
+  `.gemini/antigravity-cli/brain/<conversation>/.system_generated/logs/transcript.jsonl` in each
+  configured standing home and, on the first Gemini source, in the working home (`~/.gemini`) unless
+  it is already configured as a standing home. A shared home uses its standing source's timeline.
+  A separate working home is scanned independently of standing-home login-recording holds. Model
+  selections inside `<USER_SETTINGS_CHANGE>` blocks are normalized to lowercase slugs. A trailing
+  parenthetical effort is dropped (`Gemini 4 Argon (Medium)` becomes `gemini-4-argon`). A response
+  `model` field that already includes a hyphenated decoration (`gemini-4-carbon-medium`,
+  `gemini-4-hydrogen-tiered-high`) is stored as written. Pricing maps that decoration on the
+  Gemini account to the longest published id; the scanner does not rewrite stored names.
+  Responses are attributed
+  to an unknown model after an explicit selection change to `None`, until another model is selected
+  or supplied by the response. Model selections end at their sentence boundary; vendor guidance
+  after that sentence is ignored, and decimal version numbers are preserved. Saved parser versions
+  trigger a one-time reconciliation of rows produced by older parsing rules. Account attribution uses
+  the signed-in email from `.gemini/antigravity-cli/log/cli-*.log` (`applyAuthResult`), falling
+  back to the standing home's login timeline when no session log is present.
+  Settings blocks are read only after the user-request envelope, so quoted settings in a prompt
+  do not change accounting. A changed sign-in-log timeline causes scanned files to be reconciled
+  from the beginning, replacing their stored usage rather than adding it twice.
+  Gemini verifies a full-prefix SHA-256 digest when resuming a changed transcript, so rewrites
+  outside the shared 4 KB tail anchor also replace stored usage. This adds reads proportional to
+  transcript size on changed files; unchanged files are skipped. Older cursors are reread once.
+  Log modification times stand in for session end times; overlapping sessions or removed logs can
+  make historical account attribution approximate. Working-home responses without a usable sign-in
+  log remain unattributed. At least one standing Gemini source must be configured to start scanning.
+  Unreadable, unsafe, or malformed sign-in evidence holds that home's scan without changing its
+  stored usage or cursors; it is not treated as a missing log. Authentication records are identified
+  by their source and leading message field before strict header validation; quotes inside unrelated
+  messages do not count as authentication evidence. Discovery failures omit raw names.
+  Without a configured source, no zero-token Gemini tile is shown; existing usage rows still appear.
+- **The account key is the email.** agy names an account only by the email it logs at sign-in
+  (`gemini_cli.signed_in_email`), so `external_id` is that email in lower case. An account whose
+  Google email changes becomes a new card.
+- **Only the Gemini pool blocks.** A bucket whose id starts with `gemini-` is `blocking`. Antigravity's
+  Claude and GPT pool is a separate allowance. It is shown, and an unreadable bucket from it is left
+  out and counted on the card. An unreadable Gemini bucket fails the reading.
+- **A bucket that leaves out `remaining_fraction` is unreadable, not empty or full.** Every bucket seen
+  states it, including at `1`. Whether agy omits it at zero, as proto3 JSON can, is not known, so a
+  Gemini bucket that leaves it out fails the reading, and another pool's is left out and counted,
+  rather than being read as empty or full (the Grok answer did omit its zero: `grok.CreditsConfig`).
+- **`/credits` is not read.** It needs a second agy run on every poll, and the consumer account's
+  balance it reports is a purchase option, not a limit.
+- **The per-home keychain has an empty password** (`home_keychain`). The token in it is protected by the
+  owner-only home, as the credential files of the Codex and Grok standing homes are. A password would
+  have to be readable by the background agent without a prompt, which protects nothing more.
+- **A message agy logs with an embedded newline can put a sign-in-shaped line in the log.**
+  `gemini_cli.SIGNED_IN_LOG_PATTERN` finds a sign-in record by its glog header from `server_oauth.go`
+  at the start of a line, so the same words quoted inside one line are not a sign-in, and any record it
+  finds must read exactly as `SIGNED_IN_FIELDS` or the run is refused. A message carrying a newline
+  followed by a forged, well-formed record would still be read. Whether agy writes such a message verbatim is not
+  known. It cannot move a reading to another account: a successful `/usage` answer means agy
+  signed in, and then that run logs its own record too. A forged record naming the same account
+  changes nothing. One naming another account makes the run's sign-ins disagree, and
+  `signed_in_email` gives no reading (`NoQuotaDataError`). Parsing glog's line structure further would
+  not remove the case, because a forged line is indistinguishable from a real one.

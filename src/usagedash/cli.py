@@ -21,7 +21,7 @@ from typing import TextIO
 import httpx2
 import uvicorn
 
-from usagedash import agent, doctor, standing
+from usagedash import __version__, agent, doctor, standing
 from usagedash.access import ensure_access_token, write_bootstrap_page
 from usagedash.api import HEALTH_PATH, build_state, create_app, severity_of
 from usagedash.config import (
@@ -41,7 +41,7 @@ from usagedash.executables import canonical_executable as _canonical_executable_
 from usagedash.http import build_client
 from usagedash.models import Provider
 from usagedash.paths import same_directory
-from usagedash.pricing import Rates
+from usagedash.pricing import MICRODOLLARS_PER_DOLLAR, Rates
 from usagedash.private import (
     ensure_no_ancestor_lets_another_account_replace,
     open_private_file,
@@ -65,7 +65,6 @@ INSTALL_READY_WAIT_SECONDS = 20.0
 """How long `usagedash agent install` waits for the new agent to answer before it reports a failure."""
 INSTALL_READY_POLL_SECONDS = 0.5
 FAILED_SOURCE_SEVERITIES = frozenset({"warning", "error"})
-MICRODOLLARS_PER_DOLLAR = 1_000_000
 
 
 class MessageFreeHandlerErrors(logging.Handler):
@@ -462,6 +461,7 @@ def _rates_line(rates: Rates) -> str:
 
 def _update_rates(settings: Settings) -> int:
     """Fetch the vendors' rates, store them, and print what changed. Fails if any page was not read."""
+    _configure_logging(log_to_file=False)
     database = _open_database(settings)
     with build_client() as client:
         report = update_rates(database, client, read_keychain_secret, utc_now)
@@ -518,7 +518,12 @@ def _install_agent(settings: Settings) -> int:
         raise ConfigError("HOME must name an absolute directory")
     paths = agent.agent_paths()
     binaries = settings.binaries
-    executables = {"claude": binaries.claude, "codex": binaries.codex, "grok": binaries.grok}
+    executables = {
+        "claude": binaries.claude,
+        "codex": binaries.codex,
+        "grok": binaries.grok,
+        "gemini": binaries.gemini,
+    }
     for name, executable in executables.items():
         if Path(executable).is_absolute():
             executables[name] = str(_canonical_executable_only_this_account_can_change(Path(executable)))
@@ -728,6 +733,7 @@ def _build_parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="print the latest stored quota state")
     commands.add_parser("open", help="open the dashboard in your browser and sign the browser in")
     commands.add_parser("doctor", help="check the installation and say what to fix; starts and stops nothing")
+    commands.add_parser("version", help="print this copy's version")
     agent_parser = commands.add_parser("agent", help="manage the launchd agent that keeps the dashboard running")
     agent_parser.add_argument("action", choices=["install", "uninstall", "status"])
     login_parser = commands.add_parser(
@@ -770,6 +776,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _open(_settings_for_open())
         if arguments.command == "doctor":
             return _doctor()
+        if arguments.command == "version":
+            print(f"usagedash {__version__}")
+            return EXIT_OK
         # Why before the file is parsed: the directory check does not look at the file's own mode, and
         # a path read from a file another account can replace is the path that then runs.
         if _runs_a_configured_program(arguments):

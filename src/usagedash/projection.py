@@ -299,7 +299,9 @@ def _unconfirmed_claim(view: AccountView) -> str:
     return f"{label} had {view.headroom_percent:.0f}% headroom when last read."
 
 
-def advise(accounts: Sequence[AccountView], thresholds: Thresholds, *, now: datetime) -> Advice:
+def advise(
+    accounts: Sequence[AccountView], thresholds: Thresholds, *, now: datetime, working_login_is_read: bool
+) -> Advice:
     """Decide whether to stay on the active account, switch to another, or wait for a reset.
 
     Only a current reading supports a definite statement. An account that is not being read now may have
@@ -307,9 +309,13 @@ def advise(accounts: Sequence[AccountView], thresholds: Thresholds, *, now: date
     current reading, the answer is ``UNKNOWN`` rather than a headroom figure that may be days old. For
     the same reason ``HOLD`` names the first reset among accounts with a current reading only.
     ``now`` is the dashboard clock the views were built with. A reading dated after it is not a later read.
+    ``working_login_is_read`` is the provider's ``Provider.working_login_is_read``: when it is False, no
+    account being active says nothing about who is logged in, so the summary does not claim nobody is.
     """
     active = next((view for view in accounts if view.is_active), None)
     if active is None:
+        if not working_login_is_read:
+            return Advice(AdviceAction.UNKNOWN, "The working login is not read, so which account is in use is unknown.")
         return Advice(AdviceAction.UNKNOWN, "No account is logged in to the working login.")
     label = active.account.label
     if active.headroom_percent is None:
@@ -404,12 +410,26 @@ def build_provider_views(
                 )
                 for snapshot in sorted(latest_by_account.get(account.id, []), key=_display_order)
             )
+            if not _keeps_its_card(account, windows, is_live=is_live):
+                continue
             account_views.append(
                 _account_view(account, windows, is_active=active_ids.get(provider) == account.id, is_live=is_live)
             )
         account_views.sort(key=lambda view: (not view.is_active, not view.is_live, view.account.id))
-        views.append(ProviderView(provider, tuple(account_views), advise(account_views, thresholds, now=now)))
+        advice = advise(account_views, thresholds, now=now, working_login_is_read=provider.working_login_is_read)
+        views.append(ProviderView(provider, tuple(account_views), advice))
     return views
+
+
+def _keeps_its_card(account: AccountRow, windows: tuple[WindowView, ...], *, is_live: bool) -> bool:
+    """Report whether this account is still one the page lists.
+
+    A source can record a login and then never measure it. The Cursor hub session was stored as its
+    own Grok account that way: no windows and no facts. Once no source still has that login, the card
+    would name an account that was never read. A login a source still has keeps the card, so the page
+    can say the reading has not arrived. A measured account stays after that source moves on.
+    """
+    return is_live or bool(windows) or bool(account.facts)
 
 
 def _display_order(snapshot: SnapshotRow) -> tuple[bool, bool, int, str]:

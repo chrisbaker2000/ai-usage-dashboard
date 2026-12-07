@@ -41,7 +41,7 @@ jobs:
           bindir="$HOME/usagedash-ci-bin"
           mkdir -p "$bindir"
           chmod 755 "$bindir"
-          for name in claude codex grok
+          for name in claude codex grok agy
           do
             printf '%s\n' '#!/bin/sh' 'exit 0' > "$bindir/$name"
             chmod 755 "$bindir/$name"

@@ -1,4 +1,4 @@
-"""One GET helper that maps transport and status failures onto this package's typed errors."""
+"""GET and POST helpers that map transport and status failures onto this package's typed errors."""
 
 import math
 from collections.abc import Mapping

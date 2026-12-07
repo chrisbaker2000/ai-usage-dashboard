@@ -70,7 +70,13 @@ def _model_order(item: tuple[ModelKey, TokenCounts]) -> tuple[str, bool, int, st
 
 
 def build_token_report(
-    conn: sqlite3.Connection, accounts: Sequence[AccountRow], range_key: RangeKey, zone: ZoneInfo, now: datetime
+    conn: sqlite3.Connection,
+    accounts: Sequence[AccountRow],
+    range_key: RangeKey,
+    zone: ZoneInfo,
+    now: datetime,
+    *,
+    gemini_configured: bool = False,
 ) -> dict[str, Any]:
     """Return per-account series over the requested range, plus per-model and per-provider totals.
 
@@ -114,13 +120,15 @@ def build_token_report(
         by_model[model_key] = by_model.get(model_key, TokenCounts()).plus(row.counts)
 
     account_by_id = {account.id: account for account in accounts}
-    provider_totals: dict[Provider, TokenCounts] = {provider: TokenCounts() for provider in Provider}
+    provider_totals: dict[Provider, TokenCounts] = {
+        provider: TokenCounts() for provider in Provider if provider is not Provider.GEMINI or gemini_configured
+    }
     series_json = []
     for (provider, account_id), series in sorted(points.items(), key=_series_order):
         total = TokenCounts()
         for counts in series:
             total = total.plus(counts)
-        provider_totals[provider] = provider_totals[provider].plus(total)
+        provider_totals[provider] = provider_totals.get(provider, TokenCounts()).plus(total)
         account = account_by_id.get(account_id)
         series_json.append(
             {

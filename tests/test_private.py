@@ -23,12 +23,14 @@ from usagedash.private import (
     PRIVATE_DIRECTORY_MODE,
     PRIVATE_FILE_MODE,
     access_entries_let_others_change,
+    access_entries_let_others_in,
     ensure_no_ancestor_lets_another_account_replace,
     ensure_no_other_account_can_redirect,
     ensure_only_owner_can_change,
     ensure_private_directory,
     open_private_file,
     read_file_only_owner_can_change,
+    what_lets_another_account_access,
 )
 
 PERMISSION_BITS = 0o777
@@ -914,6 +916,81 @@ class TestWhatAnAccessControlEntryLets:
         assert access_entries_let_others_change(listed, OWNER) is True
 
 
+class TestWhoCanAccessAnEntry:
+    """The read-side check: nobody but the owner may read or change it, by permission bits or ACL."""
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            pytest.param("", id="no list"),
+            pytest.param("!#acl 1\n\n", id="a header and a blank line"),
+            pytest.param(f"group:{UUID}:everyone:12:deny:read\n", id="an entry that denies"),
+            pytest.param(f"user:{UUID}:persona:{OWNER}:allow:read,write\n", id="the owner's own entry"),
+        ],
+    )
+    def test_entries_that_let_nobody_else_in(self, listed: str) -> None:
+        assert access_entries_let_others_in(listed, OWNER) is False
+
+    @pytest.mark.parametrize(
+        "listed",
+        [
+            pytest.param(f"group:{UUID}:everyone:12:allow:read\n", id="reading alone"),
+            pytest.param(f"group:{UUID}:everyone:12:allow:readattr\n", id="reading its attributes"),
+            pytest.param(f"user:{UUID}:other:502:allow:read\n", id="another user's entry"),
+            pytest.param(f"group:{UUID}:staff:{OWNER}:allow:read\n", id="a group whose id is the owner's user id"),
+            pytest.param(f"group:{UUID}:everyone:12:audit:read\n", id="a kind other than allow or deny"),
+            pytest.param(f"group:{UUID}:every:one:12:allow:read\n", id="a line that cannot be read"),
+        ],
+    )
+    def test_entries_that_let_another_account_in(self, listed: str) -> None:
+        assert access_entries_let_others_in(listed, OWNER) is True
+
+    def test_an_owner_only_file_is_private(self, tmp_path: Path) -> None:
+        private_file = tmp_path / "secret"
+        private_file.write_bytes(b"")
+        private_file.chmod(0o600)
+
+        assert what_lets_another_account_access(private_file) is None
+
+    @pytest.mark.parametrize("mode", [0o640, 0o604, 0o610, 0o601, 0o620, 0o602])
+    def test_any_group_or_other_bit_is_access(self, tmp_path: Path, mode: int) -> None:
+        exposed = tmp_path / "exposed"
+        exposed.write_bytes(b"")
+        exposed.chmod(mode)
+
+        assert what_lets_another_account_access(exposed) == "its group or other accounts have permissions on it"
+
+    def test_a_link_to_a_private_file_is_refused_without_following_it(self, tmp_path: Path) -> None:
+        target = tmp_path / "secret"
+        target.write_bytes(b"")
+        target.chmod(0o600)
+        link = tmp_path / "link"
+        link.symlink_to(target)
+
+        assert what_lets_another_account_access(link) == "it is a symbolic link"
+
+    def test_an_entry_another_account_owns_is_refused(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        entry = tmp_path / "entry"
+        entry.write_bytes(b"")
+        entry.chmod(0o600)
+        monkeypatch.setattr(os, "geteuid", lambda: os.stat(entry).st_uid + 1)
+
+        assert what_lets_another_account_access(entry) == "it belongs to another account"
+
+    @pytest.mark.skipif(sys.platform != "darwin", reason="macOS access-control lists")
+    def test_an_owner_only_mode_with_an_allowing_access_list_is_refused(self, tmp_path: Path) -> None:
+        entry = tmp_path / "entry"
+        entry.write_bytes(b"")
+        entry.chmod(0o600)
+        subprocess.run(["/bin/chmod", "+a", "everyone allow read", str(entry)], check=True)
+
+        assert what_lets_another_account_access(entry) == "its access-control list allows another account"
+
+    def test_a_missing_entry_cannot_be_examined(self, tmp_path: Path) -> None:
+        with pytest.raises(FileNotFoundError):
+            what_lets_another_account_access(tmp_path / "absent")
+
+
 class TestPathsTheSystemDoesNotAccept:
     """A path holding a NUL character is refused by the system calls with ValueError, not OSError."""
 
@@ -1504,3 +1581,25 @@ def test_executable_directory_links_keep_their_ancestry_checks(
     else:
         with pytest.raises(ConfigError):
             ensure_no_ancestor_lets_another_account_replace(link / "python", follow_owned_links=True)
+
+
+class TestEntryExists:
+    def test_a_missing_entry_is_absent_and_a_file_is_present(self, tmp_path: Path) -> None:
+        (tmp_path / "file").write_text("")
+
+        assert (private.entry_exists(tmp_path / "missing"), private.entry_exists(tmp_path / "file")) == (False, True)
+
+    def test_a_dangling_link_is_present_because_it_is_not_followed(self, tmp_path: Path) -> None:
+        (tmp_path / "link").symlink_to(tmp_path / "nowhere")
+
+        assert private.entry_exists(tmp_path / "link") is True
+
+    def test_an_entry_that_cannot_be_examined_is_an_error_not_absence(self, tmp_path: Path) -> None:
+        locked = tmp_path / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        try:
+            with pytest.raises(ConfigError, match=r"cannot examine .*: PermissionError"):
+                private.entry_exists(locked / "inside")
+        finally:
+            locked.chmod(0o700)

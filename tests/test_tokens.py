@@ -132,6 +132,27 @@ class TestTokenReport:
         assert [row["totals"]["total"] for row in report["models"]] == [7]
         assert {item["provider"]: item["totals"]["total"] for item in report["provider_totals"]}["grok"] == 7
 
+    def test_unconfigured_gemini_does_not_report_a_measured_zero(
+        self, database: Database, seeded: dict[str, int], now: datetime
+    ) -> None:
+        with database.connect() as conn:
+            report = build_token_report(conn, db.list_accounts(conn), "30d", ZoneInfo("UTC"), now)
+
+        assert [item["provider"] for item in report["provider_totals"]] == ["claude", "codex", "grok"]
+
+    def test_gemini_rows_are_totalled_under_gemini(self, database: Database, now: datetime) -> None:
+        with database.connect() as conn:
+            db.add_file_usage(
+                conn,
+                Provider.GEMINI,
+                "file",
+                {UsageKey(UNATTRIBUTED_ACCOUNT_ID, "2026-10-03T10", "gemini-x"): TokenCounts(input_tokens=9)},
+            )
+            report = build_token_report(conn, [], "7d", ZoneInfo("UTC"), now)
+
+        totals = [(item["provider"], item["totals"]["total"]) for item in report["provider_totals"]]
+        assert totals == [("claude", 0), ("codex", 0), ("grok", 0), ("gemini", 9)]
+
     @pytest.mark.parametrize("range_key", ["24h", "7d", "30d"])
     @pytest.mark.parametrize("zone", ["UTC", "America/New_York", "Asia/Kolkata", "Australia/Eucla", "Asia/Kathmandu"])
     def test_series_model_and_provider_totals_always_agree(

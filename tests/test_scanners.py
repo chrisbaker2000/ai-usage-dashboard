@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 from collections.abc import Callable, Iterator
@@ -17,6 +18,7 @@ from usagedash.models import MAX_TOKEN_COUNT, UNATTRIBUTED_ACCOUNT_ID, Provider,
 from usagedash.paths import same_directory
 from usagedash.scanners import base as scanner_base
 from usagedash.scanners import codex as codex_scanner
+from usagedash.scanners import gemini as gemini_scanner
 from usagedash.scanners.base import (
     ANCHOR_BYTES,
     MAX_TOKENS_PER_RECORD,
@@ -35,6 +37,7 @@ from usagedash.scanners.base import (
 )
 from usagedash.scanners.claude import ClaudeTranscriptScanner, parse_transcript_line
 from usagedash.scanners.codex import CodexSessionScanner, normalize, usage_growth
+from usagedash.scanners.gemini import GeminiTranscriptScanner, normalize_model
 from usagedash.scanners.grok import GrokSessionScanner, usage_from_file
 
 BACKFILL_DAYS = 35
@@ -3350,6 +3353,65 @@ class TestGrokSessionScanner:
     def test_a_home_without_sessions_is_an_empty_scan(self, database: Database, tmp_path: Path, now: datetime) -> None:
         assert self.scan(database, tmp_path, now).files_read == 0
 
+    def test_counts_an_agent_host_session_when_the_cli_tree_is_absent(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        path = tmp_path / "agent-host" / "sessions" / "session-host" / "usage.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"turns": [grok_turn(1, now, 1000, 900, 50, model="grok-4.7")]}))
+
+        report = self.scan(database, tmp_path, now)
+
+        assert report == ScanReport(files_read=1)
+        assert usage_rows(database) == {(ACCOUNT_A, "2026-10-03T14", "grok-4.7"): TokenCounts(100, 900, 0, 50, 2, 3)}
+
+    def test_counts_the_cli_tree_and_the_agent_host_tree_without_reading_any_other_usage_file(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        self.usage_file(tmp_path).write_text(json.dumps({"turns": [grok_turn(1, now, 1000, 900, 50)]}))
+        host = tmp_path / "agent-host" / "sessions" / "session-9" / "usage.json"
+        host.parent.mkdir(parents=True)
+        host.write_text(json.dumps({"turns": [grok_turn(1, now + timedelta(hours=1), 200, 150, 20, model="grok-4.7")]}))
+        for relative in (
+            "usage.json",
+            "agent-host/usage.json",
+            "agent-host/projects/workspace/usage.json",
+            "agent-host/sessions/usage.json",
+            "agent-host/sessions/session-9/deeper/usage.json",
+            "sessions/usage.json",
+            "sessions/%2Fsome%2Fproject/usage.json",
+        ):
+            decoy = tmp_path / relative
+            decoy.parent.mkdir(parents=True, exist_ok=True)
+            decoy.write_text(json.dumps({"turns": [grok_turn(1, now, 10, 0, 1)]}))
+        locked = tmp_path / "agent-host" / "sessions" / "session-9" / "deeper"
+        locked.chmod(0)
+        try:
+            report = self.scan(database, tmp_path, now)
+        finally:
+            locked.chmod(0o700)
+
+        assert report == ScanReport(files_read=2)
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "grok-x"): TokenCounts(100, 900, 0, 50, 2, 3),
+            (ACCOUNT_A, "2026-10-03T15", "grok-4.7"): TokenCounts(50, 150, 0, 20, 2, 3),
+        }
+
+    def test_an_unlistable_agent_host_tree_is_reported_and_the_cli_tree_is_still_read(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        self.usage_file(tmp_path).write_text(json.dumps({"turns": [grok_turn(1, now, 10, 0, 1)]}))
+        host_root = tmp_path / "agent-host" / "sessions"
+        host_root.mkdir(parents=True)
+        host_root.chmod(0)
+        try:
+            report = self.scan(database, tmp_path, now)
+        finally:
+            host_root.chmod(0o700)
+
+        assert (report.files_read, report.files_failed, report.first_failure) == (1, 1, "sessions: PermissionError")
+        assert total(database).requests == 3
+
     def test_scanning_the_same_home_under_another_spelling_does_not_count_it_again(
         self, database: Database, tmp_path: Path, now: datetime
     ) -> None:
@@ -4755,10 +4817,22 @@ class TestTheBackfillFloor:
         claude_file = tmp_path / "claude" / "session.jsonl"
         codex_file = tmp_path / "codex" / "sessions" / "rollout-2026-10-03T10-00-00-aaaa.jsonl"
         grok_file = tmp_path / "grok" / "sessions" / "project" / "session" / "usage.json"
+        gemini_file = (
+            tmp_path
+            / "gemini"
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / "conv-1"
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
         for path, contents in (
             (claude_file, b"\n"),
             (codex_file, b"\n"),
             (grok_file, b'{"turns":[]}'),
+            (gemini_file, b"\n"),
         ):
             path.parent.mkdir(parents=True)
             path.write_bytes(contents)
@@ -4766,6 +4840,7 @@ class TestTheBackfillFloor:
             ClaudeTranscriptScanner(tmp_path / "claude"),
             CodexSessionScanner(tmp_path / "codex"),
             GrokSessionScanner(tmp_path / "grok"),
+            GeminiTranscriptScanner(tmp_path / "gemini"),
         )
 
         def whoever(_moment: datetime) -> int:
@@ -4776,14 +4851,14 @@ class TestTheBackfillFloor:
                 return db.load_cursors(conn, provider)
 
         before = scanner_base.backfill_floor_ns(first, 0) - 1_000_000_000
-        for path in (claude_file, codex_file, grok_file):
+        for path in (claude_file, codex_file, grok_file, gemini_file):
             os.utime(path, ns=(before, before))
         for scanner in scanners:
             scanner.scan(database, whoever, first, 0)
         assert all(cursors(scanner.provider) == {} for scanner in scanners)
 
         between = scanner_base.backfill_floor_ns(later, 0) - 1_000_000_000
-        for path in (claude_file, codex_file, grok_file):
+        for path in (claude_file, codex_file, grok_file, gemini_file):
             os.utime(path, ns=(between, between))
         for scanner in scanners:
             scanner.scan(database, whoever, later, 0)
@@ -5227,3 +5302,749 @@ class TestSavedCodexStateThatIsNotExactlyWhatTheScannerWrites:
         assert (report.files_read, report.files_failed) == (2, 0)
         assert caplog.text.count("reading the file afresh") == 1
         assert total(database) == TokenCounts(input_tokens=260, output_tokens=27, requests=4)
+
+
+def gemini_user_input(model_setting: str | None = "Gemini 4 Argon (Medium)", *, prompt: str = "hi") -> dict[str, Any]:
+    content = f"<USER_REQUEST>\n{prompt}\n</USER_REQUEST>"
+    if model_setting is not None:
+        content += (
+            "\n<USER_SETTINGS_CHANGE>\n"
+            f"The user changed setting `Model Selection` from None to {model_setting}.\n"
+            "</USER_SETTINGS_CHANGE>"
+        )
+    return {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": content}
+
+
+def gemini_response(
+    timestamp: datetime,
+    *,
+    input_tokens: int = 100,
+    cache_read: int = 40,
+    cache_write: int = 0,
+    output: int = 25,
+    thinking: int = 0,
+    reasoning: int | None = None,
+    model: object = None,
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "type": "PLANNER_RESPONSE",
+        "source": "MODEL",
+        "created_at": timestamp.isoformat().replace("+00:00", "Z"),
+        "input_tokens": input_tokens,
+        "cache_read_tokens": cache_read,
+        "cache_write_tokens": cache_write,
+        "output_tokens": output,
+        "thinking_tokens": thinking,
+    }
+    if reasoning is not None:
+        record["reasoning_tokens"] = reasoning
+    if model is not None:
+        record["model"] = model
+    return record
+
+
+def write_gemini_log(home: Path, name: str, email: str, *, ended_at: datetime | None = None) -> Path:
+    log_path = home / ".gemini" / "antigravity-cli" / "log" / name
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    line = f"I1003 14:00:00.000000       1 server_oauth.go:224] applyAuthResult: email={email}, authMethod=consumer\n"
+    log_path.write_bytes(line.encode())
+    log_path.chmod(0o600)
+    if ended_at is not None:
+        stamp = ended_at.timestamp()
+        os.utime(log_path, (stamp, stamp))
+    return log_path
+
+
+class TestGeminiTranscriptScanner:
+    @pytest.mark.parametrize(
+        ("model", "expected"),
+        [
+            ("Gemini 4 Argon (Medium)", "gemini-4-argon"),
+            ("Gemini 2.5 Pro (High)", "gemini-2.5-pro"),
+            ("None", "unknown"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "suffix", [" No need to comment on this change.", " Additional guidance without a final period"]
+    )
+    def test_model_selection_excludes_trailing_vendor_guidance(
+        self, database: Database, tmp_path: Path, now: datetime, model: str, expected: str, suffix: str
+    ) -> None:
+        selection = gemini_user_input(model)
+        selection["content"] = selection["content"].replace(
+            ".\n</USER_SETTINGS_CHANGE>", f".{suffix}\n</USER_SETTINGS_CHANGE>"
+        )
+        append(self.transcript(tmp_path), selection, gemini_response(now))
+        self.scan(database, tmp_path, now)
+        assert usage_rows(database) == {(ACCOUNT_A, "2026-10-03T14", expected): TokenCounts(100, 40, 0, 25, 0, 1)}
+
+    @pytest.mark.parametrize(
+        ("offset", "expected"),
+        [
+            (-1, "first@example.com"),
+            (0, "first@example.com"),
+            (1, "last@example.com"),
+            (60, "last@example.com"),
+            (61, "last@example.com"),
+        ],
+    )
+    def test_login_lookup_keeps_exact_and_duplicate_end_time_boundaries(
+        self, now: datetime, offset: int, expected: str
+    ) -> None:
+        timeline = [
+            (now, "first@example.com"),
+            (now, "second@example.com"),
+            (now + timedelta(seconds=60), "last@example.com"),
+        ]
+        assert gemini_scanner._email_at(timeline, now + timedelta(seconds=offset)) == expected
+
+    @pytest.mark.parametrize("clear", ["None", "none", "None (Medium)"])
+    @pytest.mark.parametrize("separate_poll", [False, True])
+    def test_clearing_a_model_selection_resets_following_responses_and_saved_state(
+        self, database: Database, tmp_path: Path, now: datetime, clear: str, separate_poll: bool
+    ) -> None:
+        transcript = self.transcript(tmp_path)
+        append(transcript, gemini_user_input(), gemini_response(now, output=10))
+        if separate_poll:
+            self.scan(database, tmp_path, now)
+        append(transcript, gemini_user_input(clear), gemini_response(now, output=20))
+        self.scan(database, tmp_path, now)
+        append(transcript, gemini_response(now, output=30))
+        self.scan(database, tmp_path, now)
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 10, 0, 1),
+            (ACCOUNT_A, "2026-10-03T14", "unknown"): TokenCounts(200, 80, 0, 50, 0, 2),
+        }
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "plugin says applyAuthResult was mentioned",
+            "I1104 12:00:00.00000 1 server_oauth.go:1] applyAuthResult: email=broken",
+            "I1104 12:00:00.000000 1 server_oauth.go:1] applyAuthResult: email=other@example.com, authMethod=consumer",
+        ],
+    )
+    @pytest.mark.parametrize("source", ["plugin.go", "server_oauth.go"])
+    def test_quoted_auth_text_in_unrelated_log_messages_does_not_hold_the_scan(
+        self,
+        database: Database,
+        tmp_path: Path,
+        now: datetime,
+        message: str,
+        source: str,
+    ) -> None:
+        log = write_gemini_log(tmp_path, "cli-session.log", "person@example.com", ended_at=now)
+        with log.open("a") as handle:
+            handle.write(f'I1104 12:00:00.000000 1 {source}:1] plugin message: "{message}"\n')
+        append(self.transcript(tmp_path), gemini_user_input(), gemini_response(now))
+        report = self.scan(database, tmp_path, now)
+        assert (report.files_read, report.files_failed) == (1, 0)
+        account = self.account_ids(database)["person@example.com"]
+        assert usage_rows(database) == {(account, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 25, 0, 1)}
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            "listing",
+            "read",
+            "malformed",
+            "header",
+            "mixed",
+            "missing_bracket",
+            "wrong_bracket",
+            "missing_colon",
+            "missing_line",
+            "spaced_source",
+            "spaced_line",
+            "repeated_bracket",
+            "spaced_brackets",
+            "trailing_punctuation",
+            "nonregular",
+        ],
+    )
+    def test_unreadable_sign_in_evidence_preserves_usage_and_cursors(
+        self,
+        database: Database,
+        tmp_path: Path,
+        now: datetime,
+        monkeypatch: pytest.MonkeyPatch,
+        failure: str,
+    ) -> None:
+        log = write_gemini_log(tmp_path, "cli-session.log", "person@example.com", ended_at=now)
+        transcript = self.transcript(tmp_path)
+        append(transcript, gemini_user_input(), gemini_response(now))
+        self.scan(database, tmp_path, now)
+        before = usage_rows(database)
+        with database.read() as conn:
+            cursors = db.load_cursors(conn, Provider.GEMINI)
+        append(transcript, gemini_response(now))
+        if failure == "listing":
+            real_scandir = os.scandir
+
+            def list_directory(path: Path) -> object:
+                if Path(path) == log.parent:
+                    raise PermissionError("sensitive path")
+                return real_scandir(path)
+
+            monkeypatch.setattr(gemini_scanner.os, "scandir", list_directory)
+        elif failure == "read":
+
+            def read_log(_path: Path) -> bytes:
+                raise PermissionError("sensitive path")
+
+            monkeypatch.setattr(gemini_scanner, "read_file_only_owner_can_change", read_log)
+        elif failure == "malformed":
+            log.write_text("I1104 12:00:00.000000 1 server_oauth.go:1] applyAuthResult: email=broken\n")
+        elif failure in {"header", "mixed"}:
+            prefix = log.read_text() if failure == "mixed" else ""
+            log.write_text(prefix + "I1104 12:00:00.00000 1 server_oauth.go:1] applyAuthResult: email=broken\n")
+        elif failure in {
+            "missing_bracket",
+            "wrong_bracket",
+            "missing_colon",
+            "missing_line",
+            "spaced_source",
+            "spaced_line",
+            "repeated_bracket",
+            "spaced_brackets",
+            "trailing_punctuation",
+        }:
+            suffix = {
+                "missing_bracket": ":224",
+                "wrong_bracket": ":224}",
+                "missing_colon": "224]",
+                "missing_line": ":]",
+                "spaced_source": " :224]",
+                "spaced_line": ": 224 ]",
+                "repeated_bracket": ":224]]",
+                "spaced_brackets": ":224] ]",
+                "trailing_punctuation": ":224]}:",
+            }[failure]
+            log.write_text(log.read_text().replace(":224]", suffix))
+        else:
+            log.unlink()
+            log.mkdir()
+        report = self.scan(database, tmp_path, now)
+        assert (report.files_read, report.files_failed) == (0, 1)
+        assert report.first_failure is not None
+        assert "sensitive" not in report.first_failure
+        assert usage_rows(database) == before
+        with database.read() as conn:
+            assert db.load_cursors(conn, Provider.GEMINI) == cursors
+
+    def test_discovery_errors_do_not_expose_conversation_names(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        transcript = self.transcript(tmp_path, "sensitive-conversation")
+        append(transcript, gemini_response(now))
+        conversation = transcript.parents[2]
+        conversation.chmod(0)
+        try:
+            report = self.scan(database, tmp_path, now)
+        finally:
+            conversation.chmod(0o700)
+        assert report.files_failed == 1
+        assert report.first_failure is not None
+        assert "sensitive-conversation" not in report.first_failure
+
+    @pytest.mark.parametrize("close_request", ["", "</USER_REQUEST>\n"])
+    def test_prompt_text_cannot_change_the_accounting_model(
+        self, database: Database, tmp_path: Path, now: datetime, close_request: str
+    ) -> None:
+        forged = close_request + str(gemini_user_input("Gemini 2.5 Flash")["content"])
+        append(
+            self.transcript(tmp_path),
+            gemini_user_input(),
+            gemini_response(now),
+            gemini_user_input(None, prompt=forged),
+            gemini_response(now),
+        )
+        self.scan(database, tmp_path, now)
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "gemini-4-argon"): TokenCounts(200, 80, 0, 50, 0, 2)
+        }
+
+    @pytest.mark.parametrize("working", [False, True])
+    def test_late_sign_in_logs_reconcile_unchanged_transcripts_without_double_counting(
+        self, database: Database, tmp_path: Path, now: datetime, working: bool
+    ) -> None:
+        append(self.transcript(tmp_path), gemini_user_input(), gemini_response(now))
+        scanner = (
+            GeminiTranscriptScanner(tmp_path / "standing", working_home=tmp_path)
+            if working
+            else (GeminiTranscriptScanner(tmp_path))
+        )
+        scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS)
+        log = write_gemini_log(tmp_path, "cli-session.log", "person@example.com", ended_at=now)
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS).files_read == 1
+        account = self.account_ids(database)["person@example.com"]
+        assert usage_rows(database) == {(account, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 25, 0, 1)}
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS).files_read == 0
+        write_gemini_log(tmp_path, "cli-session.log", "other@example.com", ended_at=now)
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS).files_read == 1
+        other = self.account_ids(database)["other@example.com"]
+        assert usage_rows(database) == {(other, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 25, 0, 1)}
+        log.unlink()
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS).files_read == 1
+        fallback = UNATTRIBUTED_ACCOUNT_ID if working else ACCOUNT_A
+        assert usage_rows(database) == {
+            (fallback, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 25, 0, 1)
+        }
+
+    def transcript(self, home: Path, conversation: str = "conv-1") -> Path:
+        return (
+            home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / conversation
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+
+    def scan(
+        self,
+        database: Database,
+        home: Path,
+        now: datetime,
+        resolver: AccountResolver | None = None,
+        *,
+        working_home: Path | None = None,
+    ) -> ScanReport:
+        return GeminiTranscriptScanner(home, working_home=working_home).scan(
+            database, resolver or everything_to(ACCOUNT_A), now, BACKFILL_DAYS
+        )
+
+    def account_ids(self, database: Database) -> dict[str, int]:
+        with database.connect() as conn:
+            return {account.external_id: account.id for account in db.list_accounts(conn)}
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("Gemini 4 Argon (Medium)", "gemini-4-argon"),
+            ("Gemini 3.8 Flash (High)", "gemini-3.8-flash"),
+            ("Gemini 3.1 Pro (Low)", "gemini-3.1-pro"),
+            ("Gemini 2.5 Flash", "gemini-2.5-flash"),
+            ("gemini-4-argon", "gemini-4-argon"),
+            ("None", None),
+            ("   (Medium)  ", None),
+        ],
+    )
+    def test_normalizes_antigravity_model_selections_to_slugs_without_thinking_effort(
+        self, raw: str, expected: str | None
+    ) -> None:
+        assert normalize_model(raw) == expected
+
+    def test_a_hyphenated_effort_already_in_the_model_id_is_kept(self) -> None:
+        assert normalize_model("gemini-4-carbon-medium") == "gemini-4-carbon-medium"
+        assert normalize_model("claude-opus-5-5-low") == "claude-opus-5-5-low"
+
+    def test_counts_planner_responses_and_attributes_them_to_the_signed_in_account_from_cli_logs(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        write_gemini_log(tmp_path, "cli-20261003_140000.log", "Person@Example.com", ended_at=now + timedelta(hours=2))
+        append(
+            self.transcript(tmp_path),
+            gemini_user_input("Gemini 4 Argon (Medium)"),
+            gemini_response(now, input_tokens=150, cache_read=50, output=30, thinking=10),
+            gemini_response(now, input_tokens=50, cache_read=20, output=15, thinking=0, reasoning=5),
+            gemini_user_input("Gemini 3.8 Flash (High)"),
+            gemini_response(now + timedelta(hours=1), input_tokens=80, cache_read=10, output=20),
+        )
+
+        report = self.scan(database, tmp_path, now)
+
+        account_id = self.account_ids(database)["person@example.com"]
+        assert report.files_read == 1
+        assert usage_rows(database) == {
+            (account_id, "2026-10-03T14", "gemini-4-argon"): TokenCounts(200, 70, 0, 45, 15, 2),
+            (account_id, "2026-10-03T15", "gemini-3.8-flash"): TokenCounts(80, 10, 0, 20, 0, 1),
+        }
+
+    def test_reuses_an_existing_gemini_account_when_the_cli_log_names_its_email(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        with database.connect() as conn:
+            existing_id = db.upsert_account(
+                conn, gemini_scanner.identity_for("person@example.com"), now - timedelta(days=1)
+            )
+        write_gemini_log(tmp_path, "cli-20261003_140000.log", "Person@Example.com", ended_at=now)
+        append(self.transcript(tmp_path), gemini_user_input(), gemini_response(now))
+
+        self.scan(database, tmp_path, now)
+
+        assert list(usage_rows(database)) == [(existing_id, "2026-10-03T14", "gemini-4-argon")]
+
+    def test_attributes_across_multiple_cli_logs_in_session_order_and_falls_back_when_none_exist(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        write_gemini_log(tmp_path, "cli-20261003_130000.log", "first@example.com", ended_at=now)
+        write_gemini_log(tmp_path, "cli-20261003_150000.log", "second@example.com", ended_at=now + timedelta(hours=1))
+        # Non-matching and unsigned logs are ignored without failing the scan.
+        (tmp_path / ".gemini" / "antigravity-cli" / "log" / "notes.txt").write_text("ignored")
+        unsigned = tmp_path / ".gemini" / "antigravity-cli" / "log" / "cli-unsigned.log"
+        unsigned.write_text("no sign-in line here\n")
+        unsigned.chmod(0o600)
+        append(
+            self.transcript(tmp_path),
+            gemini_user_input(),
+            gemini_response(now - timedelta(minutes=10), input_tokens=10, cache_read=0, output=5),
+            gemini_response(now + timedelta(hours=1), input_tokens=20, cache_read=0, output=5),
+            gemini_response(now + timedelta(hours=2), input_tokens=30, cache_read=0, output=5),
+        )
+
+        self.scan(database, tmp_path, now)
+
+        ids = self.account_ids(database)
+        assert usage_rows(database) == {
+            (ids["first@example.com"], "2026-10-03T13", "gemini-4-argon"): TokenCounts(10, 0, 0, 5, 0, 1),
+            (ids["second@example.com"], "2026-10-03T15", "gemini-4-argon"): TokenCounts(20, 0, 0, 5, 0, 1),
+            (ids["second@example.com"], "2026-10-03T16", "gemini-4-argon"): TokenCounts(30, 0, 0, 5, 0, 1),
+        }
+
+    def test_scans_the_working_home_alongside_a_standing_home_and_deduplicates_when_they_match(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        standing = tmp_path / "standing"
+        working = tmp_path / "working"
+        write_gemini_log(working, "cli-20261003_140000.log", "working@example.com", ended_at=now)
+        append(self.transcript(standing, "conv-standing"), gemini_user_input(), gemini_response(now, output=10))
+        append(self.transcript(working, "conv-working"), gemini_user_input(), gemini_response(now, output=20))
+        append(
+            self.transcript(tmp_path / "unattributed-working", "conv-unattr"),
+            gemini_user_input(),
+            gemini_response(now, output=30),
+        )
+
+        report = self.scan(database, standing, now, working_home=working)
+        same_home_scanner = GeminiTranscriptScanner(standing, working_home=standing)
+        assert same_home_scanner._working_home is None
+        self.scan(database, standing, now, working_home=tmp_path / "unattributed-working")
+
+        working_id = self.account_ids(database)["working@example.com"]
+        assert report.files_read == 2
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 10, 0, 1),
+            (working_id, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 20, 0, 1),
+            (UNATTRIBUTED_ACCOUNT_ID, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 30, 0, 1),
+        }
+
+    def test_ignores_transcript_full_chunks_and_scratch_files_and_only_reads_system_transcripts(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        conv = tmp_path / ".gemini" / "antigravity-cli" / "brain" / "conv-1"
+        logs_dir = conv / ".system_generated" / "logs"
+        append(logs_dir / "transcript.jsonl", gemini_user_input(), gemini_response(now, output=10))
+        append(logs_dir / "transcript_full.jsonl", gemini_user_input(), gemini_response(now, output=999))
+        append(logs_dir / "chunks" / "transcript.jsonl", gemini_user_input(), gemini_response(now, output=999))
+        append(conv / "scratch" / "sub" / "transcript.jsonl", gemini_user_input(), gemini_response(now, output=999))
+
+        report = self.scan(database, tmp_path, now)
+
+        assert report.files_read == 1
+        assert total(database).output_tokens == 10
+
+    def test_resuming_a_scan_carries_over_the_active_model_and_replaces_when_rewritten(
+        self, database: Database, tmp_path: Path, now: datetime, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        transcript = self.transcript(tmp_path)
+        append(transcript, gemini_user_input("Gemini 3.1 Pro (High)"), gemini_response(now, output=10))
+        assert self.scan(database, tmp_path, now).files_read == 1
+        assert self.scan(database, tmp_path, now).files_read == 0
+
+        append(transcript, gemini_response(now, output=15))
+        assert self.scan(database, tmp_path, now).files_read == 1
+        assert "reading the file afresh" not in caplog.text
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "gemini-3.1-pro"): TokenCounts(200, 80, 0, 25, 0, 2)
+        }
+
+        transcript.write_bytes(json.dumps(gemini_response(now, output=7)).encode() + b"\n")
+        assert self.scan(database, tmp_path, now).files_read == 1
+        assert usage_rows(database) == {(ACCOUNT_A, "2026-10-03T14", "unknown"): TokenCounts(100, 40, 0, 7, 0, 1)}
+
+    @pytest.mark.parametrize("appended", [False, True])
+    def test_prefix_rewrites_beyond_the_tail_anchor_replace_usage(
+        self, database: Database, tmp_path: Path, now: datetime, appended: bool
+    ) -> None:
+        transcript = self.transcript(tmp_path)
+        append(transcript, gemini_user_input(), gemini_response(now, output=10), {"padding": "x" * 8192})
+        self.scan(database, tmp_path, now)
+        original = transcript.read_bytes()
+        replacement = original.replace(b'"output_tokens": 10', b'"output_tokens": 20')
+        assert replacement != original
+        assert anchor_of(original) == anchor_of(replacement)
+        rewrite_in_place_keeping_mtime(transcript, replacement)
+        if appended:
+            append(transcript, gemini_response(now, output=5))
+        assert self.scan(database, tmp_path, now).files_read == 1
+        assert total(database).output_tokens == (25 if appended else 20)
+        assert total(database).requests == (2 if appended else 1)
+        assert self.scan(database, tmp_path, now).files_read == 0
+
+    def test_a_prefix_rewrite_during_an_incremental_read_preserves_usage_and_cursor(
+        self, database: Database, tmp_path: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        transcript = self.transcript(tmp_path)
+        append(transcript, gemini_user_input(), gemini_response(now, output=10), {"padding": "x" * 8192})
+        self.scan(database, tmp_path, now)
+        before = usage_rows(database)
+        with database.read() as conn:
+            cursors = db.load_cursors(conn, Provider.GEMINI)
+        append(transcript, gemini_response(now, output=5))
+        parse = gemini_scanner.parse_json_line
+
+        def parse_and_rewrite(line: bytes) -> object:
+            rewrite_in_place_keeping_mtime(
+                transcript, transcript.read_bytes().replace(b'"output_tokens": 10', b'"output_tokens": 20')
+            )
+            return parse(line)
+
+        monkeypatch.setattr(gemini_scanner, "parse_json_line", parse_and_rewrite)
+        report = self.scan(database, tmp_path, now)
+        assert (report.files_read, report.files_failed) == (0, 1)
+        assert report.first_failure is not None and report.first_failure.endswith("SessionFileChangedError")
+        assert usage_rows(database) == before
+        with database.read() as conn:
+            assert db.load_cursors(conn, Provider.GEMINI) == cursors
+
+    def test_handles_zero_usage_blank_lines_explicit_response_models_and_malformed_lines(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        transcript = self.transcript(tmp_path)
+        append(
+            transcript,
+            b"\n",
+            {"type": "USER_INPUT", "content": 123},
+            {"type": "USER_INPUT", "content": "no request envelope"},
+            gemini_user_input(None, prompt="plain prompt"),
+            gemini_user_input("None"),
+            gemini_user_input("???"),
+            {"type": "EPHEMERAL_MESSAGE", "content": "ignored"},
+            gemini_response(now, input_tokens=0, cache_read=0, cache_write=0, output=0, thinking=0),
+            gemini_response(now, input_tokens=0, cache_read=0, cache_write=0, output=0, thinking=12),
+            gemini_response(now, output=5, model="Gemini 2.5 Pro"),
+            gemini_response(now, output=6, model="None"),
+            [1, 2, 3],
+            {"type": "PLANNER_RESPONSE", "input_tokens": 10},
+            gemini_response(now, model=7),
+        )
+
+        report = self.scan(database, tmp_path, now)
+
+        assert (report.files_read, report.malformed_records) == (1, 3)
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "unknown"): TokenCounts(100, 40, 0, 6, 12, 2),
+            (ACCOUNT_A, "2026-10-03T14", "gemini-2.5-pro"): TokenCounts(100, 40, 0, 5, 0, 1),
+        }
+
+    def test_records_stat_and_read_failures_without_exposing_conversation_names(
+        self, database: Database, tmp_path: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        unreadable = self.transcript(tmp_path, "conv-unreadable")
+        append(unreadable, gemini_response(now))
+        unreadable.chmod(0)
+        try:
+            report = self.scan(database, tmp_path, now)
+        finally:
+            unreadable.chmod(0o600)
+        assert (report.files_read, report.files_failed) == (0, 1)
+        assert report.first_failure is not None
+        assert report.first_failure.endswith(": PermissionError")
+        assert "conv-unreadable" not in report.first_failure
+
+        real_stat = Path.stat
+
+        def fail_stat(path: Path, *args: Any, **kwargs: Any) -> os.stat_result:
+            if path == unreadable:
+                raise PermissionError("stat denied")
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "stat", fail_stat)
+        stat_report = self.scan(database, tmp_path, now)
+        assert (stat_report.files_read, stat_report.files_failed, stat_report.first_failure) == (
+            0,
+            1,
+            report.first_failure,
+        )
+
+    def test_a_partial_response_is_counted_only_after_its_newline(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        transcript = self.transcript(tmp_path)
+        append(transcript, gemini_user_input())
+        with transcript.open("ab") as handle:
+            handle.write(json.dumps(gemini_response(now)).encode())
+        assert self.scan(database, tmp_path, now).files_read == 1
+        assert total(database) == TokenCounts()
+        with transcript.open("ab") as handle:
+            handle.write(b"\n")
+        self.scan(database, tmp_path, now)
+        self.scan(database, tmp_path, now)
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 25, 0, 1)
+        }
+
+    @pytest.mark.parametrize("invalid", [-1, True, None, "1", scanner_base.MAX_TOKENS_PER_RECORD + 1])
+    def test_invalid_counts_do_not_change_the_model_or_discard_the_next_response(
+        self, database: Database, tmp_path: Path, now: datetime, invalid: object
+    ) -> None:
+        bad = gemini_response(now, model="Gemini 2.5 Flash")
+        bad["input_tokens"] = invalid
+        append(self.transcript(tmp_path), gemini_user_input(), bad, gemini_response(now))
+        report = self.scan(database, tmp_path, now)
+        assert (report.files_read, report.malformed_records) == (1, 1)
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "gemini-4-argon"): TokenCounts(100, 40, 0, 25, 0, 1)
+        }
+
+
+class TestSavedGeminiStateThatIsNotExactlyWhatTheScannerWrites:
+    def test_legacy_model_rows_are_reconciled_without_waiting_for_a_file_change(
+        self, database: Database, tmp_path: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        transcript = self.scanned(database, tmp_path, now)
+        transcript.write_bytes(
+            transcript.read_bytes().replace(
+                b"to Gemini 4 Argon (Medium).", b"to Gemini 4 Argon (Medium). Additional vendor guidance."
+            )
+        )
+        scanner = GeminiTranscriptScanner(tmp_path)
+        with monkeypatch.context() as legacy:
+            legacy.setattr(
+                gemini_scanner,
+                "_MODEL_SELECTION",
+                re.compile(
+                    r"^The user changed setting `Model Selection` from [^\r\n]+? to (?P<model>[^\r\n]+)\.$",
+                    re.MULTILINE,
+                ),
+            )
+            scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS)
+        before = total(database)
+        assert any("vendor-guidance" in model for _account, _hour, model in usage_rows(database))
+        state = self.saved_state(database)
+        del state["parser_version"]
+        self.save_state(database, state)
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS).files_read == 1
+        assert usage_rows(database) == {(ACCOUNT_A, "2026-10-03T14", "gemini-4-argon"): before}
+        assert self.saved_state(database)["parser_version"] == gemini_scanner.PARSER_VERSION
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS).files_read == 0
+
+    def test_a_cursor_without_a_prefix_digest_is_reconciled_once(
+        self, database: Database, tmp_path: Path, now: datetime
+    ) -> None:
+        self.scanned(database, tmp_path, now)
+        before = usage_rows(database)
+        state = self.saved_state(database)
+        del state["prefix"]
+        self.save_state(database, state)
+        scanner = GeminiTranscriptScanner(tmp_path)
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS).files_read == 1
+        assert usage_rows(database) == before
+        assert len(self.saved_state(database)["prefix"]) == 64
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS).files_read == 0
+
+    @pytest.mark.parametrize("field", ["device", "inode", "changed_ns"])
+    def test_invalid_file_identity_is_reread_without_recounting(
+        self,
+        database: Database,
+        tmp_path: Path,
+        now: datetime,
+        field: str,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        transcript = self.scanned(database, tmp_path, now)
+        state = self.saved_state(database)
+        state[field] = True
+        self.save_state(database, state)
+        append(transcript, gemini_response(now, input_tokens=50, output=5))
+        report = GeminiTranscriptScanner(tmp_path).scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS)
+        assert (report.files_read, report.files_failed) == (1, 0)
+        assert "reading the file afresh" in caplog.text
+        assert total(database) == TokenCounts(150, 80, 0, 15, 0, 2)
+
+    def test_an_empty_home_has_no_files_or_failures(self, database: Database, tmp_path: Path, now: datetime) -> None:
+        scanner = GeminiTranscriptScanner(tmp_path)
+        assert scanner.provider is Provider.GEMINI
+        assert scanner.scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS) == scanner_base.ScanReport()
+
+    def scanned(self, database: Database, home: Path, now: datetime) -> Path:
+        transcript = (
+            home
+            / ".gemini"
+            / "antigravity-cli"
+            / "brain"
+            / "conv-1"
+            / ".system_generated"
+            / "logs"
+            / "transcript.jsonl"
+        )
+        append(
+            transcript,
+            gemini_user_input("Gemini 4 Argon (Medium)"),
+            gemini_response(now, input_tokens=100, output=10),
+        )
+        GeminiTranscriptScanner(home).scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS)
+        return transcript
+
+    def saved_state(self, database: Database) -> dict[str, Any]:
+        with database.read() as conn:
+            row = conn.execute("SELECT state_json FROM scan_cursors WHERE provider = 'gemini'").fetchone()
+        state: dict[str, Any] = json.loads(row["state_json"])
+        return state
+
+    def save_state(self, database: Database, state: object) -> None:
+        with database.connect() as conn:
+            conn.execute("UPDATE scan_cursors SET state_json = ? WHERE provider = 'gemini'", (json.dumps(state),))
+
+    @pytest.mark.parametrize(
+        "change",
+        [
+            "not-a-dict",
+            {"anchor": None, "model": "gemini-4-argon"},
+            {"anchor": "not-hex", "model": "gemini-4-argon"},
+            {"anchor": "a" * 32, "model": None},
+            {"anchor": "a" * 32, "model": "   "},
+            {"anchor": "a" * 32, "model": "Gemini 4 Argon (Medium)"},
+            {"anchor": "a" * 32, "model": "gemini-4-argon "},
+            {"anchor": "a" * 32, "model": "None"},
+            {"anchor": "a" * 32, "model": "gemini-4-argon", "extra": 1},
+            {"anchor": "a" * 32, "model": "gemini-4-argon", "attribution": None},
+            {"anchor": "a" * 32, "model": "gemini-4-argon", "attribution": "not-hex"},
+            {"anchor": "a" * 32, "model": "gemini-4-argon", "prefix": None},
+            {"anchor": "a" * 32, "model": "gemini-4-argon", "prefix": "bad"},
+            {"anchor": "a" * 32, "model": "gemini-4-argon", "parser_version": True},
+            {"anchor": "a" * 32, "model": "gemini-4-argon", "parser_version": 0},
+            {"anchor": "a" * 32},
+        ],
+    )
+    def test_a_damaged_saved_state_is_refused_and_reread_afresh_without_double_counting(
+        self,
+        database: Database,
+        tmp_path: Path,
+        now: datetime,
+        caplog: pytest.LogCaptureFixture,
+        change: object,
+    ) -> None:
+        transcript = self.scanned(database, tmp_path, now)
+        if isinstance(change, dict):
+            base = {
+                k: v
+                for k, v in self.saved_state(database).items()
+                if k in {"device", "inode", "changed_ns", "attribution", "prefix", "parser_version"}
+            }
+            self.save_state(database, base | change)
+        else:
+            self.save_state(database, change)
+        append(transcript, gemini_response(now, input_tokens=50, output=5))
+
+        with caplog.at_level(logging.WARNING, logger="usagedash.scanners.gemini"):
+            report = GeminiTranscriptScanner(tmp_path).scan(database, everything_to(ACCOUNT_A), now, BACKFILL_DAYS)
+
+        assert (report.files_read, report.files_failed) == (1, 0)
+        assert "could not be read back; reading the file afresh" in caplog.text
+        assert usage_rows(database) == {
+            (ACCOUNT_A, "2026-10-03T14", "gemini-4-argon"): TokenCounts(150, 80, 0, 15, 0, 2)
+        }

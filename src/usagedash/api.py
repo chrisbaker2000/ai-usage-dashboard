@@ -68,7 +68,7 @@ from usagedash.pricing import (
     MICRODOLLAR,
     NO_FETCHED_RATES,
     PRICED_ON,
-    ModelCost,
+    RATE_COMPONENTS,
     Rates,
     RateTable,
     cost_note,
@@ -114,8 +114,6 @@ SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 """The methods that change nothing. A request by any other method must have come from the dashboard's page."""
 REQUEST_PARTS = frozenset({"query", "path", "body", "header", "cookie"})
 """The parts of a request FastAPI names first in the location of a validation failure."""
-RATE_SOURCE_FETCHED = "fetched"
-RATE_SOURCE_LISTED = "listed"
 RATE_UPDATES_UNAVAILABLE_MESSAGE = "This process cannot update rates."
 RATE_UPDATE_RUNNING_MESSAGE = "A rate update is already running."
 HISTORY_WINDOW = timedelta(days=7)
@@ -332,13 +330,6 @@ def _counts_text(counts: dict[str, int]) -> dict[str, str]:
     return {field: str(counts[field]) for field in _COUNT_FIELDS}
 
 
-def _rate_source(model: ModelCost) -> str | None:
-    """Name where a model row's rate came from, or None for a row with no rate."""
-    if model.fetched:
-        return RATE_SOURCE_FETCHED
-    return None if model.microdollars is None else RATE_SOURCE_LISTED
-
-
 def _costs_json(
     models: list[dict[str, Any]], fetched: RateTable = NO_FETCHED_RATES, fetched_on: str | None = None
 ) -> dict[str, Any]:
@@ -368,7 +359,7 @@ def _costs_json(
                         "priced": model.microdollars is not None,
                         "microdollars": None if model.microdollars is None else str(model.microdollars),
                         "unpriced_tokens": str(model.unpriced_tokens),
-                        "rate_source": _rate_source(model),
+                        "rate_source": model.rate_source,
                     }
                     for model in account.models
                 ],
@@ -383,8 +374,7 @@ def _rates_json(rates: Rates | None) -> dict[str, str | None] | None:
     if rates is None:
         return None
     return {
-        component: None if (rate := rates.component(component)) is None else str(rate)
-        for component in ("input", "cache_read", "cache_write", "output")
+        component: None if (rate := rates.component(component)) is None else str(rate) for component in RATE_COMPONENTS
     }
 
 
@@ -1116,8 +1106,15 @@ def create_app(
     ) -> dict[str, Any]:
         zone = _time_zone(tz)
         with database.read() as conn:
-            fetched, fetched_on = fetched_rate_table(db.list_fetched_rates(conn))
-            report = build_token_report(conn, db.list_accounts(conn), range_key, zone, clock())
+            fetched, fetched_on = fetched_rate_table(db.list_fetched_rates(conn), zone)
+            report = build_token_report(
+                conn,
+                db.list_accounts(conn),
+                range_key,
+                zone,
+                clock(),
+                gemini_configured=bool(settings.gemini_sources),
+            )
         return _token_report_json(report, fetched, fetched_on)
 
     @api.post("/rates/update")
