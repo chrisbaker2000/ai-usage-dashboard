@@ -1388,7 +1388,7 @@ class TestNothingIsRecordedForTelemetry:
     def test_fastapi_reads_exporters_from_the_environment_at_startup_unless_it_is_told_not_to(
         self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
-        """Shows the next test's environment is one FastAPI acts on. An exporter it does not support is refused."""
+        """A stock app reads exporters only when told to. An exporter it does not support is refused."""
         self.name_an_exporter(monkeypatch)
 
         with caplog.at_level(logging.WARNING), TestClient(self.stock_app()):
@@ -1415,7 +1415,12 @@ class TestNothingIsRecordedForTelemetry:
         assert provider_lookups == []
 
     def name_an_exporter(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Set what a shell with telemetry configured would hand down, naming an exporter FastAPI refuses."""
+        """Set what a shell with telemetry configured would hand down, naming an exporter FastAPI refuses.
+
+        FastAPI 0.165 reads those variables only when ``FASTAPI_OTEL_AUTO_CONFIGURE`` is true. The
+        dashboard sets ``auto_configure`` false, which overrides that variable.
+        """
+        monkeypatch.setenv("FASTAPI_OTEL_AUTO_CONFIGURE", "true")
         monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://127.0.0.1:9")
         monkeypatch.setenv("OTEL_TRACES_EXPORTER", "console")
 

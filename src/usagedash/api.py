@@ -133,10 +133,12 @@ TELEMETRY_OFF: TelemetryConfig = {
 """Every switch of FastAPI's own OpenTelemetry support, off.
 
 FastAPI records each request as spans, metrics, and logs through whatever OpenTelemetry providers the
-process has, and at startup adds exporters named by ``OTEL_*`` variables it inherits. All of that is on
-unless it is turned off. A request's path holds an account id, its log records hold exception messages
-and stack traces, and this dashboard sends nothing about its accounts anywhere. Turning off the
-exporters alone would leave a provider that something else configured still recording.
+process has. Since 0.165 it adds exporters from inherited ``OTEL_*`` variables only when
+``FASTAPI_OTEL_AUTO_CONFIGURE`` is true, and an explicit ``auto_configure`` value overrides that
+variable. The recording switches stay on unless they are turned off. A request's path holds an account
+id, its log records hold exception messages and stack traces, and this dashboard sends nothing about
+its accounts anywhere. Turning off the exporters alone would leave a provider that something else
+configured still recording.
 """
 
 INFORMATIONAL_ERROR_TYPES = frozenset({"NoQuotaDataError", "CredentialUnavailableError"})

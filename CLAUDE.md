@@ -42,7 +42,7 @@ stylesheet and the modules inline, so a browser reload alone keeps the old copie
 | -------------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `config.py`                            | Settings: defaults ← TOML ← env. Default homes tracked (Gemini has none); `[[tool]]` adds logins    |
 | `providers/{claude,codex,grok}.py`     | Direct-mode sources: read the CLI's live credential, never modify it; Grok usage via its CLI reader |
-| `providers/{claude,codex,grok}_cli.py` | CLI-mode sources for standing logins: ask the vendor CLI in that home                              |
+| `providers/{claude,codex,grok}_cli.py` | CLI-mode sources for standing logins: ask the vendor CLI in that home                               |
 | `providers/gemini_cli.py`              | Gemini standing logins: one `agy -p /usage` run per read; identity from that run's own log          |
 | `home_keychain.py`                     | A standing home's own macOS keychain, for a CLI that stores its login under a fixed keychain name   |
 | `rpc.py`                               | JSON-lines child-process client used by CLI mode                                                    |
@@ -476,10 +476,11 @@ ValidError` passing it, because a type name cannot be told from a value by its s
 - **`serve` runs `uvicorn.Server` itself, not `uvicorn.run`**, which swallows the interrupt Uvicorn
   raises again after a clean shutdown on Ctrl-C. A server that cannot start exits by itself
   (`SystemExit`) after logging why.
-- **FastAPI's native telemetry is off, every switch** (`api.TELEMETRY_OFF`). FastAPI 0.142 records
-  requests through whatever OpenTelemetry providers the process has and adds exporters from inherited
-  `OTEL_*` variables, all on by default. `tests/test_api.py` fails if a later FastAPI adds a switch
-  the constant does not name.
+- **FastAPI's native telemetry is off, every switch** (`api.TELEMETRY_OFF`). FastAPI records
+  requests through whatever OpenTelemetry providers the process has. Since 0.165 it adds exporters
+  from inherited `OTEL_*` variables only when `FASTAPI_OTEL_AUTO_CONFIGURE` is true, and an explicit
+  `auto_configure: False` overrides that variable. The recording switches stay on unless named here.
+  `tests/test_api.py` fails if a later FastAPI adds a switch the constant does not name.
 - **Loopback only, with signed and sealed exchanges for the page.** Every `/api` route needs proof of the
   owner-only `access-token`, and the page never sends the token: it asks `GET /challenge` for a
   single-use value this process issued, adds a nonce of its own, and signs method, path and query,
