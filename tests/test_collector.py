@@ -429,7 +429,6 @@ class TestFailureIsolation:
             "FAKE_PROTOCOL": "grok",
             "FAKE_SCENARIO": "billing_error",
             "FAKE_RECORD": str(tmp_path / "record"),
-            "FAKE_BILLING_ERROR": json.dumps({"code": -32603, "message": "synthetic-secret quoted by the CLI"}),
             "PATH": "/usr/bin:/bin",
         }
         source = GrokCliSource(tmp_path, FAKE_CLI, environment)

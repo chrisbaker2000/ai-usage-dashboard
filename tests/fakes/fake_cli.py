@@ -411,7 +411,7 @@ def run_grok_usage() -> None:
         sys.stdout.flush()
         return
     if SCENARIO == "billing_error":
-        sys.stderr.write(os.environ.get("FAKE_BILLING_ERROR", "usage failed") + "\n")
+        sys.stderr.write("usage failed: synthetic-secret quoted by the CLI\n")
         raise SystemExit(1)
     if SCENARIO == "not_json":
         sys.stdout.write("not-json synthetic-secret\n")

@@ -1794,12 +1794,7 @@ class TestGrokCliSource:
         grok_auth_file(tmp_path / "auth.json")
 
         with pytest.raises(ProviderRequestError, match=r"^Grok CLI usage failed \(exit 1\)$") as raised:
-            self.source(
-                tmp_path,
-                "billing_error",
-                tmp_path / "record",
-                FAKE_BILLING_ERROR='{"message": "synthetic-secret quoted by the CLI"}',
-            ).read_quota(now)
+            self.source(tmp_path, "billing_error", tmp_path / "record").read_quota(now)
 
         assert "synthetic-secret" not in str(raised.value)
 
