@@ -11,7 +11,7 @@
     "format:check": "prettier --check src/usagedash/static tests/js tests/browser playwright.config.js package.json .github"
   },
   "devDependencies": {
-    "@playwright/test": "^1.65.0",
-    "prettier": "^3.10.0"
+    "@playwright/test": "^1.66.0",
+    "prettier": "^3.10.3"
   }
 }
